@@ -57,6 +57,22 @@ class ReportConfig:
 
 
 @dataclass
+class LimiterConfig:
+    """The pytest limit as it exists on this machine (used for report text and analysis)."""
+
+    max_runs: int = 8  # concurrent pytest invocations (parent processes)
+    max_workers: int = 2  # xdist workers per invocation
+    mode: str = "rejecting"  # "rejecting" (deny + agent retry) | "queueing"
+    source: str = "~/.claude/hooks/pytest-guard.sh"
+    # A rejection is attributed to the next job requested by the same session and category
+    # within this window; the gap is that job's rejection back-off.
+    backoff_window_min: float = 15.0
+
+    def describe(self) -> str:
+        return f"{self.max_runs} concurrent runs × {self.max_workers} xdist workers"
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -86,6 +102,7 @@ class Config:
     privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
+    limiter: LimiterConfig = field(default_factory=LimiterConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -145,7 +162,15 @@ def load(path: Path | None = None) -> Config:
         with open(path, "rb") as fh:
             data = tomllib.load(fh)
         cfg.source = str(path)
-        for section in ("collect", "privacy", "storage", "report", "offload", "discovery"):
+        for section in (
+            "collect",
+            "privacy",
+            "storage",
+            "report",
+            "limiter",
+            "offload",
+            "discovery",
+        ):
             if isinstance(data.get(section), dict):
                 _apply(getattr(cfg, section), data[section])
         cfg.outcome = merged_rules(data.get("outcome"))
@@ -195,6 +220,12 @@ spool_keep_days = 7
 
 [report]
 daily_hour_local = 7
+
+[limiter]
+max_runs = 8                 # pytest-guard.sh MAX_CONCURRENT_RUNS (invocations)
+max_workers = 2              # pytest-guard.sh MAX_WORKERS (xdist workers per run)
+mode = "rejecting"           # the guard denies; agents retry after a back-off
+backoff_window_min = 15      # rejection -> next job in the same session within this window
 
 [outcome]
 infra_exit_codes = [126, 127]

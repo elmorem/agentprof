@@ -179,6 +179,9 @@ class Ingester:
         detail = redact_detail(obj.get("detail") or {}, extra_patterns=self.redact_patterns)
         ts, mono = obj["ts_utc"], int(obj["mono_ns"])
         conn = self.store.conn
+        if event == ev.REJECTED:
+            self._apply_rejected(job_id, ts, mono, detail)
+            return
         cur = conn.execute(
             "INSERT OR IGNORE INTO job_event (job_id, ts_utc, mono_ns, event, detail_json) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -242,6 +245,30 @@ class Ingester:
                     "ELSE substr(queue_note || ' | ' || ?, 1, 2000) END WHERE job_id=?",
                     (text, text, job_id),
                 )
+
+    def _apply_rejected(self, attempt_id: str, ts: str, mono: int, detail: dict) -> None:
+        """A limiter rejection: recorded in gate_event; never creates a job row."""
+        cur = self.store.conn.execute(
+            "INSERT OR IGNORE INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, "
+            "reason, category, claude_session_hash, cwd_hash, running, limit_value, source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                attempt_id,
+                self.store.host_id,
+                ts,
+                mono,
+                detail.get("decision") or "rejected",
+                (detail.get("reason") or "unspecified")[:40],
+                detail.get("category") or "other",
+                detail.get("claude_session_hash"),
+                detail.get("cwd_hash"),
+                detail.get("running") if isinstance(detail.get("running"), int) else None,
+                detail.get("limit") if isinstance(detail.get("limit"), int) else None,
+                (detail.get("source") or "")[:80] or None,
+            ),
+        )
+        if cur.rowcount:
+            self.stats["events"] += 1
 
     def _ensure_job(self, job_id: str, category: str | None) -> None:
         self.store.conn.execute(

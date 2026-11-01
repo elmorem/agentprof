@@ -353,6 +353,8 @@ class Store:
             stats["job_event"] = cur.rowcount
             cur = self.conn.execute(f"DELETE FROM job WHERE job_id IN ({old_jobs})", (j_cut,))
             stats["job"] = cur.rowcount
+            cur = self.conn.execute("DELETE FROM gate_event WHERE ts_utc < ?", (j_cut,))
+            stats["gate_event"] = cur.rowcount
             cur = self.conn.execute(
                 "DELETE FROM collector_log WHERE ts_utc < ?", (cutoff(retention_days_log),)
             )

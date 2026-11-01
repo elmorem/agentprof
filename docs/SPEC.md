@@ -696,7 +696,8 @@ real machine over time and are the user's call to start.
    absent. Added `phys_footprint` (Activity Monitor "Memory", via `proc_pid_rusage`) as
    migration 003. Denied identities are not retried.
 5. **Extra migrations** — 002 (`ingest_state` offsets, `job_event` dedupe index, indexes),
-   003 (`process_sample.phys_footprint_u64`), 004 (`collection_coverage.proc_ms`, `docker_ms`).
+   003 (`process_sample.phys_footprint_u64`), 004 (`collection_coverage.proc_ms`, `docker_ms`),
+   005 (`gate_event` for limiter rejections, see M.4).
    Migration 001 is the §D.2 schema verbatim.
 6. **Fast process walk** — psutil's private macOS C extension is used for the per-cycle walk
    (~13 ms vs ~40 ms for ~950 processes), validated against the public API at start-up with
@@ -712,7 +713,7 @@ real machine over time and are the user's call to start.
 10. **`argv_level = "none"`** — category is `other` unless `--category` is passed.
 11. **Docker backoff** — doubles from the 15 s base: 30, 60, 120, 240, then 300 s cap.
 12. **Modules beyond §C** — `collector.py` (daemon loop), `notes.py`, `export.py`,
-    `overhead.py`, `paths.py`, `jobs/outcome.py`, `sampler/footprint.py`.
+    `overhead.py`, `paths.py`, `gates.py`, `jobs/outcome.py`, `sampler/footprint.py`.
 
 ### M.3 Budget (§J.0) as measured
 
@@ -724,11 +725,19 @@ real machine over time and are the user's call to start.
 | DB growth | ≈ 120–135 MB/day steady state | < 100 MB/day — **over**; tunable via `proc_interval_s`, `min_cpu_percent` |
 | Wrapper latency (median) | ≈ 27 ms | < 10 ms — **over**; CPython start-up alone is 16–23 ms |
 
-### M.4 Open items for Mark
+### M.4 Decisions taken (2026-10-31)
 
-1. Approve (or not) the pytest-guard hook patch before pytest is wrapped.
-2. Decide whether to extend the event contract with a `rejected` event emitted by the hook so
-   rejected attempts and back-off become measurable.
-3. Confirm the pilot should reason about 8 × 2, not 6.
-4. Whether exceeding the limit has produced concrete symptoms (calibrates §G.7).
-5. Start the 24-hour soak (`agentprof start`), then review a real daily report.
+1. **Hook patch applied** to `~/.claude/hooks/pytest-guard.sh` (backup alongside): wrapped pytest
+   is guarded, the wrapper is not double-counted, and every block is reported via `agentprof gate`.
+2. **Event contract extended** with `rejected` (migration 005, table `gate_event`). A rejection is
+   not a job; analysis attributes concurrency rejections to the next job from the same session
+   and category within 15 min, adds the gap to that job's queue wait, and reports rejections,
+   back-off p50/p90 and abandoned attempts (daily report §3b, hourly rejection column).
+3. **The limit is 8 × 2**, held in `[limiter]` config and used in all report and
+   experiment-plan text instead of "six".
+4. **24-hour soak started** with `agentprof start` (LaunchAgent, editable `uv tool` install).
+
+### M.5 Open items for Mark
+
+1. Whether exceeding the limit has produced concrete symptoms (calibrates §G.7).
+2. Review the first real daily report after the soak.

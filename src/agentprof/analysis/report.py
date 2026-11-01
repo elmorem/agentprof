@@ -33,6 +33,7 @@ L_SAMPLE_BOUNDARY = (
     "process-level resource data exists only for processes alive at a sample boundary"
 )
 L_QUEUE_OVERLAP = "NOT user wall-clock saved"
+L_BACKOFF = "rejection back-off"
 L_HEURISTIC_VM = "Docker VM (heuristic)"
 
 LINT_RULES: dict[str, tuple[str, ...]] = {
@@ -46,6 +47,7 @@ LINT_RULES: dict[str, tuple[str, ...]] = {
     "correlation": (L_OBSERVATIONAL,),
     "processes": (L_SAMPLE_BOUNDARY,),
     "queue": (L_QUEUE_OVERLAP,),
+    "rejections": (L_BACKOFF, L_OBSERVATIONAL),
     "metric_matrix": (L_UNSUPPORTED,),
 }
 
@@ -153,6 +155,13 @@ def build(
 
     jobs = cx.load_jobs(conn, w)
     cx.attach_job_resources(conn, jobs)
+    window_s = cfg.limiter.backoff_window_min * 60
+    gates = cx.load_gate_events(conn, w, lookback_s=window_s)
+    rej = cx.attach_rejection_backoff(jobs, gates, window_s)
+    gates_in_window = [g for g in gates if g["ts_utc"] >= w.start_utc]
+    rej_per_hour: dict[str, int] = defaultdict(int)
+    for g in gates_in_window:
+        rej_per_hour[cx._bucket_key(g["ts_utc"], bucket_s)] += 1
     buckets = cx.host_buckets(conn, w, bucket_s, interval)
     cov = cx.sample_coverage(conn, w, interval)
     pcpu = cx.process_cpu_by_group(conn, w)
@@ -244,6 +253,7 @@ def build(
                         else DASH
                     ),
                     ", ".join(f"{c}×{n}" for c, n in sorted(cats.items())) or DASH,
+                    rej_per_hour.get(b.start_utc, 0),
                 ]
             )
         md.append(
@@ -258,6 +268,7 @@ def build(
                     f"max {L_SWAP_OCC}",
                     "disk R/W MB/s",
                     "jobs active",
+                    "limiter rejections",
                 ],
                 rows,
             )
@@ -267,7 +278,10 @@ def build(
     md.append("")
 
     # 3. Jobs ------------------------------------------------------------------------
-    md += _jobs_section(jobs)
+    md += _jobs_section(jobs, cfg)
+    if gates_in_window:
+        present.add("rejections")
+    md += _rejections_section(rej, gates_in_window, cfg)
 
     # 4. Top consumers ------------------------------------------------------------------
     md += ["## 4. Top consumers outside any job", ""]
@@ -414,7 +428,48 @@ def build(
     return Report(kind=kind, window=w, markdown=text, present=present, lint_problems=problems)
 
 
-def _jobs_section(jobs: list[dict]) -> list[str]:
+def _rejections_section(rej: dict, gates: list[dict], cfg: Config) -> list[str]:
+    lim = cfg.limiter
+    md = [
+        "## 3b. Limiter rejections",
+        "",
+        f"Limit: {lim.describe()} (`{lim.source}`, mode: {lim.mode}). A rejecting limiter denies the "
+        "command before it exists and the agent retries later, so this cost is invisible to the job "
+        f"wrapper. Each rejection is matched to the next job requested by the same Claude session "
+        f"within {lim.backoff_window_min:g} min; the gap is that job's **{L_BACKOFF}** (included in "
+        f"its queue wait). The matching is {L_OBSERVATIONAL}: an agent may have done other work meanwhile.",
+        "",
+    ]
+    if not gates:
+        return [*md, "_No rejections recorded in this window._", ""]
+    delayed = rej["delayed_jobs"]
+    b = [j["backoff_s"] for j in delayed]
+    n = [j["rejections"] for j in delayed]
+    md.append(
+        table(
+            ["Metric", "Value"],
+            [
+                ["Rejections (all reasons)", len(gates)],
+                ["By reason", ", ".join(f"{k} {v}" for k, v in rej["by_reason"].items())],
+                ["Sessions affected", rej["sessions"]],
+                ["Jobs delayed by concurrency rejections", len(delayed)],
+                [
+                    f"{L_BACKOFF} per delayed job p50 / p90",
+                    f"{fs(cx.pct(b, 50))} / {fs(cx.pct(b, 90))}",
+                ],
+                ["Rejections per delayed job (median)", fn(cx.median(n), 1) if n else DASH],
+                [
+                    "Concurrency rejections with no later job (abandoned or retried elsewhere)",
+                    rej["abandoned"],
+                ],
+            ],
+        )
+    )
+    md.append("")
+    return md
+
+
+def _jobs_section(jobs: list[dict], cfg: Config | None = None) -> list[str]:
     md = ["## 3. Jobs by category", ""]
     if not jobs:
         return [*md, "_No wrapped jobs in this window._", ""]
@@ -445,7 +500,7 @@ def _jobs_section(jobs: list[dict]) -> list[str]:
                 "Category",
                 "Jobs",
                 "Max concurrent",
-                "Queue wait p50/p90",
+                "Queue wait p50/p90 (incl. rejection back-off)",
                 "Execution p50/p90",
                 "Turnaround p50/p90",
                 "Outcomes",
@@ -456,7 +511,7 @@ def _jobs_section(jobs: list[dict]) -> list[str]:
     md += [
         "",
         "Queue wait = requested → granted when the limiter reports a `granted` event, "
-        "otherwise requested → started. Per-job values; overlapping waits are not summed "
+        "otherwise requested → started, plus any rejection back-off (§3b). Per-job values; overlapping waits are not summed "
         f"(summed waits would be {L_QUEUE_OVERLAP}).",
         "",
     ]
@@ -667,7 +722,7 @@ def _weekly_sections(jobs, buckets, cov, top, containers, w, cfg: Config) -> lis
     ]
 
     # 11. Experiment plan --------------------------------------------------------------
-    md += experiment_plan(sig)
+    md += experiment_plan(sig, cfg.limiter.describe())
     return md
 
 
@@ -697,12 +752,14 @@ def signatures(jobs, buckets, top) -> dict:
     }
 
 
-def experiment_plan(sig: dict | None = None) -> list[str]:
+def experiment_plan(
+    sig: dict | None = None, limit: str = "8 concurrent runs × 2 xdist workers"
+) -> list[str]:
     sig = sig or {}
     return [
         "## Proposed next experiment (controlled comparison, run manually)",
         "",
-        "agentprof only measures. Nothing here raises the pytest limit beyond six, kills processes, or "
+        f"agentprof only measures. Nothing here raises the pytest limit beyond the current {limit}, kills processes, or "
         "changes resource limits. Run each cell ≥ 5 times in A-B-B-A-A-B order on a clean `git status` "
         "at the same HEAD; report median and IQR, not mean.",
         "",
@@ -711,7 +768,7 @@ def experiment_plan(sig: dict | None = None) -> list[str]:
             [
                 [
                     "E1 Baseline",
-                    "Representative pytest job set at the existing allowed concurrency, Docker services up",
+                    f"Representative pytest job set at the existing allowed concurrency ({limit}), Docker services up",
                     "Reference point",
                     "not yet run",
                 ],
@@ -774,7 +831,7 @@ def experiment_plan(sig: dict | None = None) -> list[str]:
                 ],
                 [
                     "No signature (all cells similar)",
-                    "Limit of six may be conservative for stability reasons not visible in metrics",
+                    f"The current limit ({limit}) may be conservative for stability reasons not visible in metrics",
                     DASH,
                 ],
             ],

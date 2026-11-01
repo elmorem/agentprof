@@ -20,8 +20,11 @@ STARTED = "started"
 FINISHED = "finished"
 CANCELLED = "cancelled"
 NOTE = "note"
+# A limiter refused to let a command run (no job exists). `job_id` is a fresh id for the
+# attempt; the ingester stores it in `gate_event`, never in `job`.
+REJECTED = "rejected"
 
-KNOWN_EVENTS = frozenset({REQUESTED, GRANTED, STARTED, FINISHED, CANCELLED, NOTE})
+KNOWN_EVENTS = frozenset({REQUESTED, GRANTED, STARTED, FINISHED, CANCELLED, NOTE, REJECTED})
 TERMINAL_EVENTS = frozenset({FINISHED, CANCELLED})
 
 MAX_EVENTS_PER_JOB = 32

@@ -16,20 +16,34 @@
 
 `pressure_index (derived, heuristic)` is a heuristic built from available memory (estimate), compressor occupancy, compression rate and swap activity; macOS exposes no unprivileged pressure API. Swap activity (swap-in/out deltas) is what indicates current memory pain; swap occupancy only shows what was swapped at some point since boot. Relationships between jobs and pressure are observational, not causal. Disk rates are host-level counters; attributing them to processes is inference (per-process disk I/O is unsupported on macOS).
 
-| Hour | CPU avg/max % | pressure_index (derived, heuristic) avg/max | min available memory (estimate) | max compressor | swap activity in/out | max swap occupancy | disk R/W MB/s | jobs active |
-|---|---|---|---|---|---|---|---|---|
-| 10-31 09:00 | 35 / 35 | 15 / 15 | 24.00 GiB | 10.00 GiB | 0 MiB / 0 MiB | 8.00 GiB | 1.0 / 1.8 | — |
-| 10-31 10:00 | 35 / 35 | 15 / 15 | 24.00 GiB | 10.00 GiB | 0 MiB / 0 MiB | 8.00 GiB | 1.0 / 1.8 | — |
-| 10-31 11:00 | 64 / 92 | 38 / 60 | 6.00 GiB | 14.00 GiB | 1.41 GiB / 720 MiB | 8.00 GiB | 1.0 / 1.8 | dotnet-build×2, pytest×7 |
+| Hour | CPU avg/max % | pressure_index (derived, heuristic) avg/max | min available memory (estimate) | max compressor | swap activity in/out | max swap occupancy | disk R/W MB/s | jobs active | limiter rejections |
+|---|---|---|---|---|---|---|---|---|---|
+| 10-31 09:00 | 35 / 35 | 15 / 15 | 24.00 GiB | 10.00 GiB | 0 MiB / 0 MiB | 8.00 GiB | 1.0 / 1.8 | — | 0 |
+| 10-31 10:00 | 35 / 35 | 15 / 15 | 24.00 GiB | 10.00 GiB | 0 MiB / 0 MiB | 8.00 GiB | 1.0 / 1.8 | — | 0 |
+| 10-31 11:00 | 64 / 92 | 38 / 60 | 6.00 GiB | 14.00 GiB | 1.41 GiB / 720 MiB | 8.00 GiB | 1.0 / 1.8 | dotnet-build×2, pytest×7 | 8 |
 
 ## 3. Jobs by category
 
-| Category | Jobs | Max concurrent | Queue wait p50/p90 | Execution p50/p90 | Turnaround p50/p90 | Outcomes |
+| Category | Jobs | Max concurrent | Queue wait p50/p90 (incl. rejection back-off) | Execution p50/p90 | Turnaround p50/p90 | Outcomes |
 |---|---|---|---|---|---|---|
-| pytest | 7 | 2 | 33.0 s / 36.2 s | 90.0 s / 90.0 s | 2.0 min / 2.1 min | success 5, failure 1, infra_failure 1 |
+| pytest | 7 | 2 | 38.0 s / 2.1 min | 90.0 s / 90.0 s | 2.0 min / 2.1 min | success 5, failure 1, infra_failure 1 |
 | dotnet-build | 2 | 2 | 36.5 s / 36.9 s | 3.3 min / 3.3 min | 3.9 min / 3.9 min | success 2 |
 
-Queue wait = requested → granted when the limiter reports a `granted` event, otherwise requested → started. Per-job values; overlapping waits are not summed (summed waits would be NOT user wall-clock saved).
+Queue wait = requested → granted when the limiter reports a `granted` event, otherwise requested → started, plus any rejection back-off (§3b). Per-job values; overlapping waits are not summed (summed waits would be NOT user wall-clock saved).
+
+## 3b. Limiter rejections
+
+Limit: 8 concurrent runs × 2 xdist workers (`~/.claude/hooks/pytest-guard.sh`, mode: rejecting). A rejecting limiter denies the command before it exists and the agent retries later, so this cost is invisible to the job wrapper. Each rejection is matched to the next job requested by the same Claude session within 15 min; the gap is that job's **rejection back-off** (included in its queue wait). The matching is observational: an agent may have done other work meanwhile.
+
+| Metric | Value |
+|---|---|
+| Rejections (all reasons) | 8 |
+| By reason | concurrency 7, workers 1 |
+| Sessions affected | 2 |
+| Jobs delayed by concurrency rejections | 3 |
+| rejection back-off per delayed job p50 / p90 | 90.0 s / 90.0 s |
+| Rejections per delayed job (median) | 2.0 |
+| Concurrency rejections with no later job (abandoned or retried elsewhere) | 1 |
 
 ## 4. Top consumers outside any job
 

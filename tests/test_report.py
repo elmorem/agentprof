@@ -202,6 +202,36 @@ def seed(store) -> None:
                     }
                 ]
             )
+    # Limiter rejections: pytest jobs 2-4 belong to one session and were each rejected twice
+    # (90 s and 30 s before their request); plus a workers rejection and one abandoned attempt.
+    c.execute(
+        "UPDATE job SET claude_session_hash='sess000000aa' WHERE job_id IN (?, ?, ?)",
+        tuple(jobs[2:5]),
+    )
+    gid = 0
+    for k in (2, 3, 4):
+        req_s = (120 + k * 2) * 60
+        for before in (90, 30):
+            gid += 1
+            t = start + timedelta(seconds=req_s - before)
+            c.execute(
+                "INSERT INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, reason, category, "
+                "claude_session_hash, running, limit_value, source) VALUES (?, 'test-host', ?, ?, 'rejected', "
+                "'concurrency', 'pytest', 'sess000000aa', 8, 8, 'pytest-guard')",
+                (f"{gid:08d}-1111-4000-8000-000000000000", ts(t), (req_s - before) * S),
+            )
+    for gid, reason, sec in ((90, "workers", 7300), (91, "concurrency", 10500)):
+        c.execute(
+            "INSERT INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, reason, category, "
+            "claude_session_hash, source) VALUES (?, 'test-host', ?, ?, 'rejected', ?, 'pytest', "
+            "'sess000000bb', 'pytest-guard')",
+            (
+                f"{gid:08d}-1111-4000-8000-000000000000",
+                ts(start + timedelta(seconds=sec)),
+                sec * S,
+                reason,
+            ),
+        )
     store.log("warn", "docker", "docker ok -> unavailable", {"reason": "x"})
     store.commit()
 
@@ -218,7 +248,7 @@ def test_report_lint_clean(seeded, kind):
     rep = report.build(seeded.conn, config.load(), kind=kind, now=NOW)
     assert rep.lint_problems == [], rep.lint_problems
     assert "Report lint warnings" not in rep.markdown
-    for flag in ("memory", "pressure", "rss_sum", "docker", "swap", "queue"):
+    for flag in ("memory", "pressure", "rss_sum", "docker", "swap", "queue", "rejections"):
         assert flag in rep.present
 
 
@@ -240,6 +270,18 @@ def test_weekly_contents(seeded):
     assert "infra_failure" in md or "Infra failures" in md
     # Docker VM and containers adjacent, never summed into a total.
     assert "never summed" in md and "total docker" not in md.lower()
+
+
+def test_rejection_backoff_attribution(seeded):
+    md = report.build(seeded.conn, config.load(), kind="daily", now=NOW).markdown
+    sec = md.split("## 3b. Limiter rejections", 1)[1].split("## 4.", 1)[0]
+    assert "| Rejections (all reasons) | 8 |" in sec
+    assert "| By reason | concurrency 7, workers 1 |" in sec
+    assert "| Jobs delayed by concurrency rejections | 3 |" in sec
+    assert "| rejection back-off per delayed job p50 / p90 | 90.0 s / 90.0 s |" in sec
+    assert "| Rejections per delayed job (median) | 2.0 |" in sec
+    assert "abandoned or retried elsewhere) | 1 |" in sec
+    assert "8 concurrent runs × 2 xdist workers" in sec
 
 
 def test_lint_detects_missing_labels_and_causal_language():

@@ -14,7 +14,7 @@ resource-limit changes, no root, no network. The full specification is in
 Python 3.11+ and one runtime dependency (`psutil`).
 
 ```bash
-uv tool install /Users/markelmore/_code/agentprof     # puts `agentprof` on PATH (~/.local/bin)
+uv tool install --python 3.12 --editable /Users/markelmore/_code/agentprof   # `agentprof` on PATH (~/.local/bin)
 # or, for development:
 cd /Users/markelmore/_code/agentprof && make install    # uv sync -> .venv/bin/agentprof
 ```
@@ -48,30 +48,24 @@ agentprof report --weekly        #    adds turnaround decomposition, offload ran
 * The limit is `MAX_CONCURRENT_RUNS=8` pytest **invocations** (parent processes, not xdist
   workers), plus `MAX_WORKERS=2` xdist workers per run — up to ~16 workers machine-wide.
 
-Two interactions were verified against the hook's own patterns. **Neither is safe to ignore**:
+**Hook patch (applied 2026-10-31; original kept as `pytest-guard.sh.bak-2026-10-31`).**
+Before the patch, wrapping pytest *bypassed* the guard (its `run_re` did not recognise
+`agentprof run --`), and the guard's `pgrep` counted the wrapper itself as a pytest run when the
+wrapped command contained `-m pytest` or `…/bin/pytest`. The patch:
 
-1. **Bypass.** The hook's `run_re` does not recognise `agentprof run --` as a prefix, so
-   `agentprof run -- pytest …` is *not guarded*. This violates the "never bypass the limiter"
-   invariant (spec §F.3.7).
-2. **Double counting.** The hook's `pgrep` pattern matches the wrapper process itself when the
-   wrapped command contains `-m pytest` or `…/bin/pytest`, halving the effective limit.
-   (Bare `agentprof run -- pytest …` is not double counted.)
+1. adds `agentprof run [opts] --` to the transparent command prefixes, so wrapped pytest is guarded;
+2. excludes `agentprof run` processes from the concurrency count;
+3. reports every block via `agentprof gate --reason concurrency|workers|coverage` (session id
+   and cwd are hashed). Telemetry only: it runs after the decision, ignores all errors, and is
+   skipped if `agentprof` is not on PATH.
 
-Suggested two-line patch to the hook (not applied — it is outside this repo and affects every
-session; apply only if you want pytest wrapped):
+Verified: identical allow/block decisions to the original hook for unwrapped commands; wrapped
+pytest is now blocked under the same rules; blocks still happen with agentprof absent.
 
-```bash
-# in run_re, add agentprof to the transparent prefixes:
-#   ((rtk|env|time|nice|uv[[:space:]]+run|poetry[[:space:]]+run)[[:space:]]+)*
-# becomes
-#   ((rtk|env|time|nice|uv[[:space:]]+run|poetry[[:space:]]+run|agentprof[[:space:]]+run([[:space:]]+-[^[:space:]]+)*[[:space:]]+--)[[:space:]]+)*
-
-# and exclude the wrapper from the concurrency count:
-running=$(pgrep -fl -- '^[^ ]*[Pp]ython[0-9.]* .*(bin/pytest|-m pytest)( |$)' | grep -v 'agentprof run' | wc -l | tr -d ' ')
-```
-
-Until then, wrap non-pytest entry points (`dotnet build`, `make`, `docker compose`) freely —
-the guard only inspects pytest.
+Because the guard rejects instead of queueing, the cost of the limit is measured from these
+`rejected` events: each is matched to the next job the same Claude session requests (within
+`[limiter] backoff_window_min`, default 15 min) and the gap is that job's *rejection back-off*,
+added to its queue wait in reports (§3b of the daily report).
 
 ## Measuring queue time
 
@@ -93,6 +87,7 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `start [--foreground]` / `stop` / `status [--json]` | Collector service (user LaunchAgent, no root) |
 | `run [--category X] [--repo L] [--new-job] -- <cmd>` | Behaviourally invisible job wrapper |
 | `note [job_id] [text…] [--event granted]` | Attach a note / manual `granted` event |
+| `gate --reason R [--running N --limit M] [--session ID]` | Record a limiter rejection (called by the pytest guard hook) |
 | `report [--daily\|--weekly] [--since ISO] [--out F] [--no-save]` | Markdown report |
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
 | `prune [--now]` | Retention + size cap (delegated to the collector while it holds the writer lock) |
@@ -116,6 +111,12 @@ min_rss_mb = 200
 [privacy]
 argv_level = "category"  # "normalized" stores a redacted command line; raw argv never stored
 store_cmdline = false
+
+[limiter]
+max_runs = 8             # pytest-guard.sh MAX_CONCURRENT_RUNS (invocations)
+max_workers = 2          # pytest-guard.sh MAX_WORKERS (xdist workers per run)
+mode = "rejecting"
+backoff_window_min = 15
 ```
 
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
@@ -157,10 +158,5 @@ Report golden files live in `tests/golden/` (`UPDATE_GOLDEN=1 pytest tests/test_
 
 ## Open questions
 
-1. **Queue cost under a rejecting limiter.** Rejected attempts and agent back-off are invisible
-   to a command wrapper. Measuring them needs the hook to emit an event (e.g. a `rejected`
-   event keyed by the hashed session id). Proposed, not built — it extends the event contract.
-2. **"Six" vs. eight.** The spec assumes a limit of six; the hook enforces eight invocations ×
-   two workers. Confirm which number the pilot should reason about.
-3. **Symptoms above the limit.** Has exceeding the limit produced a concrete symptom (swap
+1. **Symptoms above the limit.** Has exceeding the limit produced a concrete symptom (swap
    thrash, Docker VM OOM, timeouts, UI freezes)? This calibrates the §G.7 decision table.

@@ -140,3 +140,50 @@ def test_config_show_and_init():
     assert r.returncode == 0 and paths.config_path().exists()
     r = ap("config")
     assert '"argv_level": "category"' in r.stdout
+
+
+def test_gate_rejection_end_to_end():
+    r = ap(
+        "gate",
+        "--reason",
+        "concurrency",
+        "--running",
+        "8",
+        "--limit",
+        "8",
+        "--session",
+        "raw-session-id-123",
+        "--cwd",
+        "/Users/x/secret-repo",
+    )
+    assert r.returncode == 0 and r.stdout == "" and r.stderr == ""
+    s = ingest_all()
+    try:
+        assert s.conn.execute("SELECT COUNT(*) FROM job").fetchone()[0] == 0, (
+            "a rejection is not a job"
+        )
+        g = s.conn.execute("SELECT * FROM gate_event").fetchone()
+        assert (g["reason"], g["category"], g["running"], g["limit_value"], g["source"]) == (
+            "concurrency",
+            "pytest",
+            8,
+            8,
+            "pytest-guard",
+        )
+        assert (
+            len(g["claude_session_hash"]) == 12 and g["claude_session_hash"] != "raw-session-id-123"
+        )
+        s.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        blob = paths.db_path().read_bytes()
+        assert b"raw-session-id-123" not in blob and b"secret-repo" not in blob
+    finally:
+        s.close()
+
+
+def test_gate_never_fails_the_caller():
+    r = ap(
+        "gate", "--reason", "concurrency", env={**os.environ, "AGENTPROF_HOME": "/dev/null/nope"}
+    )
+    assert r.returncode == 0 and r.stderr == ""
+    r = ap("gate", "--reason", "made-up-reason")
+    assert r.returncode == 0

@@ -190,6 +190,21 @@ def cmd_note(a) -> int:
     return 0
 
 
+def cmd_gate(a) -> int:
+    from agentprof import gates
+
+    gates.record(
+        reason=a.reason,
+        category=a.category,
+        running=a.running,
+        limit=a.limit,
+        session=a.session or None,
+        cwd=a.cwd or None,
+        source=a.source,
+    )
+    return 0  # never affects the caller
+
+
 def cmd_report(a) -> int:
     from datetime import UTC, datetime
 
@@ -369,6 +384,18 @@ def build_parser():
     s.add_argument("job_id", nargs="?", help="job id (default: $AGENTPROF_JOB_ID or best match)")
     s.add_argument("text", nargs="*")
     s.set_defaults(func=cmd_note)
+
+    s = sub.add_parser("gate", help="record a limiter rejection (called by the pytest guard hook)")
+    s.add_argument(
+        "--reason", default="concurrency", help="concurrency | workers | coverage | other"
+    )
+    s.add_argument("--category", default="pytest")
+    s.add_argument("--running", type=int)
+    s.add_argument("--limit", type=int)
+    s.add_argument("--session", help="Claude Code session id (hashed before storage)")
+    s.add_argument("--cwd", help="working directory (hashed before storage)")
+    s.add_argument("--source", default="pytest-guard")
+    s.set_defaults(func=cmd_gate)
 
     s = sub.add_parser("report", help="Markdown report to stdout and reports/")
     g = s.add_mutually_exclusive_group()

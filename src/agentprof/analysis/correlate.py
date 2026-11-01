@@ -421,3 +421,77 @@ def collector_anomalies(conn: sqlite3.Connection, w: Window) -> list[dict]:
             (w.start_utc, w.end_utc),
         )
     ]
+
+
+# ---------------------------------------------------------------------------- limiter rejections
+def load_gate_events(conn: sqlite3.Connection, w: Window, lookback_s: float = 0.0) -> list[dict]:
+    start = (
+        clock.utc_from_epoch(clock.parse_utc(w.start_utc) - lookback_s)
+        if lookback_s
+        else w.start_utc
+    )
+    return [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM gate_event WHERE ts_utc >= ? AND ts_utc < ? ORDER BY ts_utc, id",
+            (start, w.end_utc),
+        )
+    ]
+
+
+def attach_rejection_backoff(jobs: list[dict], gates: list[dict], window_s: float) -> dict:
+    """Attribute concurrency rejections to the job that later ran in the same session.
+
+    A rejection belongs to the first job requested by the same Claude session in the same
+    category after it (within ``window_s``) and after that session's previous job request.
+    The job's ``backoff_s`` is the monotonic time from its first such rejection to its
+    request; ``queue_s`` becomes limiter wait + back-off. Rejections with no later job are
+    counted as ``abandoned``. Per job; never summed across overlapping jobs.
+    """
+    for j in jobs:
+        j.setdefault("rejections", 0)
+        j.setdefault("backoff_s", None)
+    by_key: dict[tuple, list[dict]] = defaultdict(list)
+    for j in jobs:
+        if j.get("claude_session_hash") and j.get("requested_mono_ns") is not None:
+            by_key[(j["claude_session_hash"], j["category"])].append(j)
+    for js in by_key.values():
+        js.sort(key=lambda j: j["requested_mono_ns"])
+    matched: set[int] = set()
+    for g in gates:
+        if g["reason"] != "concurrency" or not g.get("claude_session_hash"):
+            continue
+        prev_req = None
+        for j in by_key.get((g["claude_session_hash"], g["category"]), []):
+            req = j["requested_mono_ns"]
+            if req <= g["mono_ns"]:
+                prev_req = req
+                continue
+            # Same boot sanity check: monotonic and wall deltas must roughly agree.
+            mono_gap = (req - g["mono_ns"]) / 1e9
+            wall_gap = clock.parse_utc(j["requested_ts_utc"]) - clock.parse_utc(g["ts_utc"])
+            if (
+                mono_gap <= window_s
+                and abs(mono_gap - wall_gap) < 60
+                and (prev_req is None or prev_req < g["mono_ns"])
+            ):
+                j["rejections"] += 1
+                j["backoff_s"] = max(j["backoff_s"] or 0.0, mono_gap)
+                matched.add(g["id"])
+            break
+    for j in jobs:
+        if j["backoff_s"] is not None:
+            j["queue_s"] = (j.get("limiter_wait_s") or 0.0) + j["backoff_s"]
+    by_reason: dict[str, int] = defaultdict(int)
+    for g in gates:
+        by_reason[g["reason"]] += 1
+    conc = [g for g in gates if g["reason"] == "concurrency"]
+    return {
+        "total": len(gates),
+        "by_reason": dict(sorted(by_reason.items())),
+        "sessions": len({g["claude_session_hash"] for g in gates if g.get("claude_session_hash")}),
+        "concurrency": len(conc),
+        "matched": len(matched),
+        "abandoned": len(conc) - len(matched),
+        "delayed_jobs": [j for j in jobs if j["backoff_s"] is not None],
+    }

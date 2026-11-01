@@ -241,6 +241,10 @@ _SAFE_DETAIL_KEYS = frozenset(
         "events_dropped",
         "nested",
         "tty",
+        "decision",
+        "running",
+        "limit",
+        "source",
     }
 )
 
