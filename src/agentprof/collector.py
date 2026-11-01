@@ -1,0 +1,354 @@
+"""Collector daemon: the single writer (spec §A.1, §E.3, §H.6).
+
+Each cycle: clock pair + gap/drift check -> spool ingest -> host sample -> process sample
+(when due) -> Docker poll (when due, with backoff) -> self-measurement -> coverage row,
+all in one transaction. Prunes every ``prune_every_h`` hours.
+
+Crash-loop guard: start times are recorded in ``collector-starts.json``; 5 starts within
+10 minutes make the collector write ``collector.disabled`` and exit 0. The LaunchAgent
+uses ``KeepAlive = {SuccessfulExit = false}``, so a clean exit is not restarted and the
+collector stays disabled until ``agentprof start`` clears the marker.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import time
+from pathlib import Path
+
+from agentprof import clock, paths
+from agentprof.config import Config
+from agentprof.ingest import Ingester
+from agentprof.sampler.docker import DockerSampler
+from agentprof.sampler.host import HostSampler
+from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
+from agentprof.sampler.selfmon import SelfMonitor
+from agentprof.store import Store, open_or_recover
+
+CRASH_WINDOW_S = 600
+CRASH_LIMIT = 5
+
+
+class AlreadyRunning(RuntimeError):
+    pass
+
+
+class CrashLoopDisabled(RuntimeError):
+    pass
+
+
+def record_start_and_check(now: float | None = None) -> bool:
+    """Record a start; return True if the crash-loop limit has been reached."""
+    now = now or time.time()
+    f = paths.starts_file()
+    try:
+        starts = json.loads(f.read_text()) if f.exists() else []
+    except (OSError, ValueError):
+        starts = []
+    starts = [s for s in starts if isinstance(s, (int, float)) and now - s < CRASH_WINDOW_S]
+    starts.append(now)
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(starts))
+    except OSError:
+        pass
+    return len(starts) >= CRASH_LIMIT
+
+
+def clear_crash_state() -> None:
+    for p in (paths.starts_file(), paths.disabled_marker()):
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class Collector:
+    def __init__(self, cfg: Config, *, docker: DockerSampler | None = None) -> None:
+        self.cfg = cfg
+        self.home = paths.home()
+        self.home.mkdir(parents=True, exist_ok=True)
+        self._lock_fd: int | None = None
+        self.store: Store | None = None
+        self.stop_requested = False
+        c = cfg.collect
+        self.host = HostSampler()
+        self.procs = ProcessSampler(
+            min_cpu_percent=c.interesting.min_cpu_percent,
+            min_rss_mb=c.interesting.min_rss_mb,
+            uss_every_n=c.uss_every_n,
+            idle_every_n=c.idle_every_n,
+            store_cmdline=cfg.privacy.store_cmdline,
+            redact_patterns=cfg.privacy.redact_patterns,
+        )
+        self.docker = docker or DockerSampler(
+            interval_s=c.docker_interval_s, max_backoff_s=c.docker_max_backoff_s
+        )
+        self.selfmon = SelfMonitor()
+        self.drift = clock.DriftDetector(interval_s=min(c.host_interval_s, c.proc_interval_s))
+        self.next_proc_mono = 0
+        self.last_prune_mono = 0
+        self.cycles = 0
+        self.started_utc = clock.utc_now()
+        self.last_sample_utc: str | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+    def acquire_lock(self) -> None:
+        fd = os.open(paths.lock_file(), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            os.close(fd)
+            raise AlreadyRunning("another agentprof collector is running") from exc
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode())
+        self._lock_fd = fd
+
+    def open(self) -> None:
+        store, warning = open_or_recover(paths.db_path())
+        self.store = store
+        self.ingester = Ingester(
+            store, paths.spool_dir(), redact_patterns=self.cfg.privacy.redact_patterns
+        )
+        if warning:
+            store.log("warn", "service", warning)
+            rebuilt = self.ingester.rebuild_from_archive()
+            store.log("info", "service", "rebuilt jobs from archived spool", {"files": rebuilt})
+        store.log("info", "service", "collector started", {"pid": os.getpid()})
+
+    def close(self) -> None:
+        if self.store is not None:
+            try:
+                self.store.log("info", "service", "collector stopped")
+            except Exception:
+                pass
+            self.store.close()
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+
+    def install_signal_handlers(self) -> None:
+        def _stop(_signum, _frame):
+            self.stop_requested = True
+
+        signal.signal(signal.SIGTERM, _stop)
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGHUP, _stop)
+
+    # ------------------------------------------------------------------ main loop
+    def run(self, *, duration_s: float | None = None, max_cycles: int | None = None) -> int:
+        interval = self.cfg.collect.host_interval_s
+        deadline = clock.mono_now() + int(duration_s * 1e9) if duration_s else None
+        while not self.stop_requested:
+            t0 = clock.mono_now()
+            self.cycle()
+            if max_cycles is not None and self.cycles >= max_cycles:
+                break
+            if deadline is not None and clock.mono_now() >= deadline:
+                break
+            next_t = t0 + int(interval * 1e9)
+            while not self.stop_requested:
+                remaining = (next_t - clock.mono_now()) / 1e9
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, 0.5))
+        return 0
+
+    def cycle(self) -> None:
+        assert self.store is not None
+        store = self.store
+        pair = clock.ClockPair.now()
+        t_start = clock.mono_now()
+        self.cycles += 1
+        gaps = self.drift.check(pair)
+        host_id = store.host_id
+        cov: dict = {"ts_utc": pair.ts_utc, "mono_ns": pair.mono_ns}
+
+        # Ingest first so jobs that started in the last interval are attributable now.
+        self.ingester.scan()
+
+        store.begin()
+        try:
+            for g in gaps:
+                store.log(
+                    "info" if g["kind"] == "gap" else "warn",
+                    "service",
+                    "sampling gap" if g["kind"] == "gap" else "clock_adjustment",
+                    g,
+                )
+            host_row = self.host.sample(pair.ts_utc, pair.mono_ns, host_id)
+            store.insert_host_sample(host_row)
+            boot_id = host_row["boot_id"]
+
+            if pair.mono_ns >= self.next_proc_mono:
+                self.next_proc_mono = pair.mono_ns + int(self.cfg.collect.proc_interval_s * 1e9)
+                jobs = active_jobs_from_rows(store.active_jobs())
+                try:
+                    t_proc = clock.mono_now()
+                    rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
+                    cov["proc_ms"] = int((clock.mono_now() - t_proc) / 1e6)
+                    store.insert_process_samples(rows)
+                    cov.update(
+                        n_procs_seen=pst.n_seen,
+                        n_procs_interesting=pst.n_interesting,
+                        uss_attempted=pst.uss_attempted,
+                        uss_success=pst.uss_success,
+                    )
+                except Exception as exc:
+                    self.selfmon.fail("procs")
+                    store.log(
+                        "error", "procs", "process sampling failed", {"error": repr(exc)[:200]}
+                    )
+
+            if not self.cfg.collect.docker_enabled:
+                cov["docker_skipped"] = "disabled"
+            elif not self.docker.due(pair.mono_ns):
+                cov["docker_skipped"] = "backoff" if self.docker.failures else "not_due"
+            else:
+                t_dock = clock.mono_now()
+                rows = self.docker.sample(pair.ts_utc, pair.mono_ns, host_id)
+                cov["docker_ms"] = int((clock.mono_now() - t_dock) / 1e6)
+                cov["docker_ok"] = 1 if rows is not None else 0
+                if rows:
+                    store.insert_container_samples(rows)
+                for old, new, reason in self.docker.transitions:
+                    store.log(
+                        "warn" if new == "unavailable" and old == "ok" else "info",
+                        "docker",
+                        f"docker {old} -> {new}",
+                        {"reason": reason, "next_poll_s": self.docker.current_interval()},
+                    )
+                self.docker.transitions.clear()
+
+            for comp, n in self.host.failures.items():
+                if n in (1, 10, 100, 1000):
+                    store.log("warn", "host", "metric unavailable", {"metric": comp, "count": n})
+            cpu, rss = self.selfmon.measure()
+            cov.update(
+                cycle_ms=int((clock.mono_now() - t_start) / 1e6),
+                self_cpu_percent_since_start=cpu,
+                self_rss_u64=rss,
+                gaps_json=json.dumps(gaps) if gaps else None,
+            )
+            store.insert_coverage(cov)
+            store.commit()
+        except Exception as exc:
+            store.rollback()
+            self.selfmon.fail("cycle")
+            try:
+                store.log("error", "service", "cycle failed", {"error": repr(exc)[:300]})
+            except Exception:
+                pass
+        self.last_sample_utc = pair.ts_utc
+        self._maybe_prune(pair.mono_ns)
+        self._write_status(cov)
+
+    def _maybe_prune(self, mono_ns: int) -> None:
+        req = paths.home() / "prune.request"
+        if req.exists():
+            # `agentprof prune` while we hold the writer lock: honour it here.
+            try:
+                mode = req.read_text().strip()
+                req.unlink()
+            except OSError:
+                mode = "debounced"
+            debounced = self.last_prune_mono and mono_ns - self.last_prune_mono < 3600 * 1e9
+            if mode == "now" or not debounced:
+                self.last_prune_mono = mono_ns
+                prune(self.store, self.cfg, ingester=self.ingester)
+            return
+        every = self.cfg.storage.prune_every_h * 3600 * 1e9
+        if self.last_prune_mono and mono_ns - self.last_prune_mono < every:
+            return
+        if not self.last_prune_mono:
+            self.last_prune_mono = mono_ns  # first prune one period after start
+            return
+        self.last_prune_mono = mono_ns
+        prune(self.store, self.cfg, ingester=self.ingester)
+
+    def _write_status(self, cov: dict) -> None:
+        status = {
+            "pid": os.getpid(),
+            "started_utc": self.started_utc,
+            "last_sample_utc": self.last_sample_utc,
+            "cycles": self.cycles,
+            "docker_state": self.docker.state,
+            "docker_last_error": self.docker.last_error,
+            "docker_next_poll_s": self.docker.current_interval(),
+            "self_cpu_percent": cov.get("self_cpu_percent_since_start"),
+            "self_rss_u64": cov.get("self_rss_u64"),
+            "last_cycle_ms": cov.get("cycle_ms"),
+        }
+        tmp = paths.status_file().with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(status))
+            tmp.replace(paths.status_file())
+        except OSError:
+            pass
+
+
+def prune(store: Store, cfg: Config, *, ingester: Ingester | None = None) -> dict:
+    s = cfg.storage
+    stats = store.prune(
+        retention_days_samples=s.retention_days_samples,
+        retention_days_jobs=s.retention_days_jobs,
+        retention_days_log=s.retention_days_log,
+        max_db_mb=s.max_db_mb,
+        vacuum=True,
+    )
+    if ingester is not None:
+        stats["spool_dirs_removed"] = ingester.cleanup_archive(s.spool_keep_days)
+    store.log("info", "service", "prune complete", stats)
+    return stats
+
+
+def run_collector(
+    cfg: Config, *, duration_s: float | None = None, max_cycles: int | None = None
+) -> int:
+    """Entry point used by the LaunchAgent and `agentprof start --foreground`."""
+    paths.home().mkdir(parents=True, exist_ok=True)
+    if paths.disabled_marker().exists():
+        print("agentprof collector is disabled after a crash loop; run `agentprof start`.")
+        return 0
+    if record_start_and_check():
+        paths.disabled_marker().write_text(clock.utc_now())
+        print("agentprof collector: 5 starts within 10 minutes; disabling itself.")
+        return 0
+    col = Collector(cfg)
+    try:
+        col.acquire_lock()
+    except AlreadyRunning as exc:
+        print(f"agentprof: {exc}")
+        return 0
+    col.install_signal_handlers()
+    try:
+        col.open()
+        return col.run(duration_s=duration_s, max_cycles=max_cycles)
+    finally:
+        col.close()
+        # A clean run of more than the crash window is not part of a crash loop.
+        if time.time() - _parse_start(col.started_utc) > CRASH_WINDOW_S:
+            try:
+                paths.starts_file().unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _parse_start(ts: str) -> float:
+    try:
+        return clock.parse_utc(ts)
+    except Exception:
+        return time.time()
+
+
+def spool_backlog(spool_dir: Path | None = None) -> int:
+    d = spool_dir or paths.spool_dir()
+    if not d.exists():
+        return 0
+    return sum(1 for p in d.iterdir() if p.is_file() and p.suffix == ".jsonl")

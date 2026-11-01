@@ -1,0 +1,419 @@
+"""Command-line entry point (spec §E.1).
+
+``agentprof run`` takes a fast path that avoids argparse and every heavy import: it is on
+the hot path of every wrapped command.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+
+# ---------------------------------------------------------------------------- run fast path
+def _run_fast(args: list[str]) -> int:
+    category = repo = None
+    new_job = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            i += 1
+            break
+        if a in ("--category", "--repo") and i + 1 < len(args):
+            if a == "--category":
+                category = args[i + 1]
+            else:
+                repo = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--category="):
+            category = a.split("=", 1)[1]
+        elif a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        elif a == "--new-job":
+            new_job = True
+        elif a in ("-h", "--help"):
+            sys.stdout.write(
+                "usage: agentprof run [--category NAME] [--repo LABEL] [--new-job] -- <command> [args...]\n"
+            )
+            return 0
+        else:
+            break  # first non-option: the command starts here
+        i += 1
+    from agentprof.jobs.wrapper import run
+
+    return run(args[i:], category=category, repo=repo, new_job=new_job)
+
+
+# ---------------------------------------------------------------------------- commands
+def cmd_doctor(a) -> int:
+    from agentprof import config
+
+    if a.overhead:
+        from agentprof import overhead
+
+        res = overhead.run(
+            seconds=a.seconds,
+            wrapper_runs=a.wrapper_runs,
+            progress=(lambda _m: None) if a.json else (lambda m: print(m, file=sys.stderr)),
+        )
+        if a.json:
+            import json
+
+            print(json.dumps(res, indent=2, default=str))
+        else:
+            print(overhead.render(res), end="")
+        return 0
+    from agentprof import discovery
+
+    rep = discovery.inventory(config.load())
+    if a.json:
+        import json
+
+        print(json.dumps(rep, indent=2, default=str))
+    else:
+        print(discovery.render_text(rep), end="")
+    return 0
+
+
+def cmd_start(a) -> int:
+    from agentprof import collector, config, paths, service
+
+    cfg = config.load()
+    config.write_default()
+    collector.clear_crash_state()
+    if a.foreground:
+        print(f"agentprof collector (foreground) writing to {paths.db_path()}; Ctrl-C to stop.")
+        return collector.run_collector(cfg, duration_s=a.duration)
+    ok, msg = service.start()
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_stop(_a) -> int:
+    from agentprof import service
+
+    ok, msg = service.stop()
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_collect(a) -> int:
+    from agentprof import collector, config
+
+    return collector.run_collector(config.load(), duration_s=a.duration, max_cycles=a.max_cycles)
+
+
+def cmd_status(a) -> int:
+    import json
+    import time
+
+    from agentprof import clock, paths, service
+    from agentprof.collector import spool_backlog
+
+    st: dict = {"service": service.state()}
+    st["disabled_after_crash_loop"] = paths.disabled_marker().exists()
+    hb = paths.status_file()
+    if hb.exists():
+        try:
+            st["collector"] = json.loads(hb.read_text())
+        except ValueError:
+            st["collector"] = None
+    db = paths.db_path()
+    st["db_path"] = str(db)
+    st["db_size_mb"] = (
+        round(
+            sum(p.stat().st_size for p in db.parent.glob(db.name + "*") if p.is_file()) / 1024**2, 2
+        )
+        if db.exists()
+        else None
+    )
+    st["spool_backlog_files"] = spool_backlog()
+    c = st.get("collector") or {}
+    running = st["service"].get("state") == "running" or _pid_alive(c.get("pid"))
+    st["running"] = bool(running)
+    if c.get("last_sample_utc"):
+        st["last_sample_age_s"] = round(time.time() - clock.parse_utc(c["last_sample_utc"]), 1)
+    if a.json:
+        print(json.dumps(st, indent=2, default=str))
+        return 0
+    state = (
+        "disabled (crash loop — run `agentprof start`)"
+        if st["disabled_after_crash_loop"]
+        else ("running" if running else "stopped")
+    )
+    print(f"collector: {state}")
+    svc = st["service"]
+    print(
+        f"  LaunchAgent: installed={svc.get('installed')} loaded={svc.get('loaded')} state={svc.get('state', '—')} pid={svc.get('pid', '—')}"
+    )
+    if c:
+        print(
+            f"  started: {c.get('started_utc')} · cycles: {c.get('cycles')} · last sample age: {st.get('last_sample_age_s', '—')} s"
+        )
+        print(
+            f"  self: cpu {c.get('self_cpu_percent')}% of one core since start · rss {round((c.get('self_rss_u64') or 0) / 1024**2, 1)} MB · last cycle {c.get('last_cycle_ms')} ms"
+        )
+        print(
+            f"  docker: {c.get('docker_state')} (next poll {c.get('docker_next_poll_s')} s){' — ' + c['docker_last_error'] if c.get('docker_last_error') else ''}"
+        )
+    print(
+        f"  db: {st['db_path']} ({st['db_size_mb'] if st['db_size_mb'] is not None else 'not created'} MB)"
+    )
+    print(f"  spool backlog: {st['spool_backlog_files']} file(s)")
+    return 0
+
+
+def _pid_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (ProcessLookupError, ValueError):
+        return False
+    except PermissionError:
+        return True
+
+
+def cmd_note(a) -> int:
+    from agentprof import notes
+
+    try:
+        job_id = notes.add(a.job_id, " ".join(a.text) if a.text else None, a.event)
+    except notes.NoteError as exc:
+        print(f"agentprof note: {exc}", file=sys.stderr)
+        return 2
+    if a.verbose:
+        print(job_id)
+    return 0
+
+
+def cmd_report(a) -> int:
+    from datetime import UTC, datetime
+
+    from agentprof import config, paths
+    from agentprof.analysis import report
+    from agentprof.store import Store
+
+    cfg = config.load()
+    try:
+        store = Store.open_readonly(paths.db_path())
+    except FileNotFoundError:
+        print("agentprof report: no database yet — run `agentprof start` first.", file=sys.stderr)
+        return 1
+    kind = "weekly" if a.weekly else "daily"
+    try:
+        rep = report.build(store.conn, cfg, kind=kind, since=a.since)
+    finally:
+        store.close()
+    print(rep.markdown, end="")
+    if a.out:
+        out = a.out
+    elif a.no_save:
+        out = None
+    else:
+        out = paths.reports_dir() / f"{kind}-{datetime.now(UTC).strftime('%Y-%m-%dT%H%M')}.md"
+    if out:
+        from pathlib import Path
+
+        out = Path(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(rep.markdown, encoding="utf-8")
+        print(f"\n(report saved to {out})", file=sys.stderr)
+    return 0
+
+
+def cmd_export(a) -> int:
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from agentprof import config, export, paths
+    from agentprof.store import Store
+
+    if a.redacted is False:
+        print(
+            "agentprof export: unredacted export is not supported; exporting redacted.",
+            file=sys.stderr,
+        )
+    cfg = config.load()
+    try:
+        store = Store.open_readonly(paths.db_path())
+    except FileNotFoundError:
+        print("agentprof export: no database yet.", file=sys.stderr)
+        return 1
+    out = (
+        Path(a.out)
+        if a.out
+        else paths.home()
+        / "exports"
+        / f"agentprof-export-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S')}.zip"
+    )
+    try:
+        manifest = export.export(store.conn, paths.db_path(), cfg, out, include_db=not a.no_db)
+    finally:
+        store.close()
+    print(f"wrote {out} ({len(manifest['files'])} files, redacted)")
+    return 0
+
+
+def cmd_prune(a) -> int:
+    import fcntl
+
+    from agentprof import collector, config, paths
+    from agentprof.store import Store
+
+    cfg = config.load()
+    paths.home().mkdir(parents=True, exist_ok=True)
+    fd = os.open(paths.lock_file(), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        req = paths.home() / "prune.request"
+        req.write_text("now" if a.now else "debounced")
+        print("collector is running (single writer); it will prune on its next cycle.")
+        return 0
+    try:
+        if not paths.db_path().exists():
+            print("nothing to prune (no database).")
+            return 0
+        store = Store.open(paths.db_path())
+        try:
+            from agentprof.ingest import Ingester
+
+            stats = collector.prune(store, cfg, ingester=Ingester(store, paths.spool_dir()))
+        finally:
+            store.close()
+        print("pruned: " + ", ".join(f"{k}={v}" for k, v in stats.items() if v))
+        return 0
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def cmd_uninstall(a) -> int:
+    from agentprof import service
+
+    if a.purge:
+        try:
+            answer = input('This deletes all agentprof data. Type "purge" to confirm: ')
+        except EOFError:
+            answer = ""
+        if answer.strip() != "purge":
+            print("aborted; nothing deleted.")
+            return 1
+    for msg in service.uninstall(purge=a.purge):
+        print(msg)
+    return 0
+
+
+def cmd_config(a) -> int:
+    from agentprof import config, paths
+
+    if a.init:
+        p = config.write_default()
+        print(f"config at {p}")
+        return 0
+    import json
+
+    cfg = config.load()
+    print(f"# config file: {cfg.source or str(paths.config_path()) + ' (not present; defaults)'}")
+    print(f"# data home:   {paths.home()}")
+    print(json.dumps(cfg.to_dict(), indent=2, sort_keys=True))
+    return 0
+
+
+# ---------------------------------------------------------------------------- parser
+def build_parser():
+    import argparse
+
+    from agentprof import __version__
+
+    p = argparse.ArgumentParser(
+        prog="agentprof",
+        description="Read-only local profiling toolkit. It observes; it never acts.",
+    )
+    p.add_argument("--version", action="version", version=f"agentprof {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("doctor", help="read-only environment inventory")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--overhead", action="store_true", help="measure collector + wrapper overhead")
+    s.add_argument("--seconds", type=float, default=60.0, help="overhead run length (default 60)")
+    s.add_argument("--wrapper-runs", type=int, default=200)
+    s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("start", help="install (if needed) and start the collector LaunchAgent")
+    s.add_argument("--foreground", action="store_true", help="run the collector in this terminal")
+    s.add_argument("--duration", type=float, default=None, help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_start)
+
+    s = sub.add_parser("stop", help="stop the collector (spool keeps accumulating)")
+    s.set_defaults(func=cmd_stop)
+
+    s = sub.add_parser("status", help="collector state")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_status)
+
+    s = sub.add_parser("run", help="wrap a command: agentprof run [--category X] -- <cmd>")
+    s.add_argument("--category")
+    s.add_argument("--repo")
+    s.add_argument("--new-job", action="store_true")
+    s.add_argument("command", nargs=argparse.REMAINDER)
+
+    s = sub.add_parser("note", help="attach a note or manual event (e.g. granted) to a job")
+    s.add_argument("--event", choices=["note", "granted"], default="note")
+    s.add_argument("--verbose", "-v", action="store_true", help="print the resolved job id")
+    s.add_argument("job_id", nargs="?", help="job id (default: $AGENTPROF_JOB_ID or best match)")
+    s.add_argument("text", nargs="*")
+    s.set_defaults(func=cmd_note)
+
+    s = sub.add_parser("report", help="Markdown report to stdout and reports/")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--daily", action="store_true")
+    g.add_argument("--weekly", action="store_true")
+    s.add_argument("--since", help="ISO-8601 start (UTC if no offset)")
+    s.add_argument("--out", help="write the report to this file")
+    s.add_argument("--no-save", action="store_true", help="print only; do not save under reports/")
+    s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("export", help="redacted zip of reports, aggregates and a scrubbed DB copy")
+    s.add_argument("--redacted", action=argparse.BooleanOptionalAction, default=True)
+    s.add_argument("--out")
+    s.add_argument("--no-db", action="store_true", help="omit the scrubbed SQLite copy")
+    s.set_defaults(func=cmd_export)
+
+    s = sub.add_parser("prune", help="apply retention and size caps")
+    s.add_argument("--now", action="store_true")
+    s.set_defaults(func=cmd_prune)
+
+    s = sub.add_parser(
+        "uninstall", help="stop and remove the LaunchAgent (data kept unless --purge)"
+    )
+    s.add_argument("--purge", action="store_true")
+    s.set_defaults(func=cmd_uninstall)
+
+    s = sub.add_parser("config", help="show effective configuration")
+    s.add_argument("--init", action="store_true", help="write a default config.toml if missing")
+    s.set_defaults(func=cmd_config)
+
+    s = sub.add_parser("collect", help=argparse.SUPPRESS)
+    s.add_argument("--duration", type=float, default=None)
+    s.add_argument("--max-cycles", type=int, default=None)
+    s.set_defaults(func=cmd_collect)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "run":
+        return _run_fast(argv[1:])
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

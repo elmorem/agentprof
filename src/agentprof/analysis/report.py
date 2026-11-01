@@ -1,0 +1,783 @@
+"""Daily and weekly Markdown reports (spec §G) with honesty labels enforced by lint (§G.4).
+
+Reports are static Markdown, written to ``reports/`` and printed to stdout. Analysis is
+read-only against the database.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+
+from agentprof import clock
+from agentprof.analysis import correlate as cx
+from agentprof.analysis import offload
+from agentprof.analysis.pressure import LABEL as PRESSURE_LABEL
+from agentprof.config import Config
+
+# ---------------------------------------------------------------------------- labels (§G.4)
+L_AVAILABLE = "available memory (estimate)"
+L_PRESSURE = PRESSURE_LABEL
+L_RSS = "RSS sum (upper bound)"
+L_DOCKER = "never summed"
+L_CANDIDATE = offload.LABEL
+L_SWAP_OCC = "swap occupancy"
+L_SWAP_ACT = "swap activity"
+L_OBSERVATIONAL = "observational"
+L_INFERENCE = "inference"
+L_UNSUPPORTED = "unsupported"
+L_SAMPLE_BOUNDARY = (
+    "process-level resource data exists only for processes alive at a sample boundary"
+)
+L_QUEUE_OVERLAP = "NOT user wall-clock saved"
+L_HEURISTIC_VM = "Docker VM (heuristic)"
+
+LINT_RULES: dict[str, tuple[str, ...]] = {
+    "memory": (L_AVAILABLE,),
+    "pressure": (L_PRESSURE,),
+    "rss_sum": (L_RSS,),
+    "docker": (L_DOCKER,),
+    "offload": (L_CANDIDATE,),
+    "swap": (L_SWAP_OCC, L_SWAP_ACT),
+    "disk": (L_INFERENCE,),
+    "correlation": (L_OBSERVATIONAL,),
+    "processes": (L_SAMPLE_BOUNDARY,),
+    "queue": (L_QUEUE_OVERLAP,),
+    "metric_matrix": (L_UNSUPPORTED,),
+}
+
+# Words that imply causation; allowed only inside the experiment-plan section.
+CAUSAL_WORDS = ("caused by", "causes ", "proves", "proven speedup", "will speed up")
+
+
+def lint(markdown: str, present: set[str]) -> list[str]:
+    """Return a list of violations (empty = compliant)."""
+    problems = []
+    low = markdown.lower()
+    for flag in sorted(present):
+        for label in LINT_RULES.get(flag, ()):
+            if label.lower() not in low:
+                problems.append(f"missing label for {flag!r}: {label!r}")
+    head = low.split("## proposed next experiment", 1)[0]
+    for word in CAUSAL_WORDS:
+        if word in head:
+            problems.append(f"causal language outside experiment section: {word.strip()!r}")
+    return problems
+
+
+# ---------------------------------------------------------------------------- formatting
+DASH = "—"
+
+
+def fb(n: float | None) -> str:
+    """Bytes -> GiB/MiB string; None -> dash (absent, never zero)."""
+    if n is None:
+        return DASH
+    if abs(n) >= 1024**3:
+        return f"{n / 1024**3:.2f} GiB"
+    return f"{n / 1024**2:.0f} MiB"
+
+
+def fs(s: float | None) -> str:
+    if s is None:
+        return DASH
+    if s < 1:
+        return f"{s * 1000:.0f} ms"
+    if s < 120:
+        return f"{s:.1f} s"
+    if s < 7200:
+        return f"{s / 60:.1f} min"
+    return f"{s / 3600:.1f} h"
+
+
+def fp(x: float | None, digits: int = 1) -> str:
+    return DASH if x is None else f"{x:.{digits}f}%"
+
+
+def fn(x: float | None, digits: int = 1) -> str:
+    return DASH if x is None else f"{x:.{digits}f}"
+
+
+def table(headers: list[str], rows: list[list[str]]) -> str:
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    for r in rows:
+        out.append("| " + " | ".join(str(c).replace("|", "\\|") for c in r) + " |")
+    return "\n".join(out)
+
+
+def _avg(v: list[float]) -> float | None:
+    return sum(v) / len(v) if v else None
+
+
+# ---------------------------------------------------------------------------- report
+@dataclass
+class Report:
+    kind: str
+    window: cx.Window
+    markdown: str
+    present: set[str] = field(default_factory=set)
+    lint_problems: list[str] = field(default_factory=list)
+
+
+def _window(kind: str, since: str | None, now: datetime | None) -> cx.Window:
+    now = now or datetime.now(UTC)
+    if since:
+        start = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=UTC)
+    else:
+        start = now - (timedelta(days=7) if kind == "weekly" else timedelta(days=1))
+    return cx.Window(
+        start_utc=clock.format_utc(int(start.timestamp() * 1e9)),
+        end_utc=clock.format_utc(int(now.timestamp() * 1e9)),
+    )
+
+
+def build(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    *,
+    kind: str = "daily",
+    since: str | None = None,
+    now: datetime | None = None,
+) -> Report:
+    w = _window(kind, since, now)
+    interval = cfg.collect.host_interval_s
+    bucket_s = 3600
+    present: set[str] = {"metric_matrix", "correlation", "disk", "processes"}
+    meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM meta")}
+    ncpu = int(meta.get("logical_cpus") or os.cpu_count() or 1)
+
+    jobs = cx.load_jobs(conn, w)
+    cx.attach_job_resources(conn, jobs)
+    buckets = cx.host_buckets(conn, w, bucket_s, interval)
+    cov = cx.sample_coverage(conn, w, interval)
+    pcpu = cx.process_cpu_by_group(conn, w)
+    top = cx.top_consumers(conn, w)
+    vm = cx.docker_vm_footprint(conn, w)
+    containers = cx.container_summary(conn, w)
+    anomalies = cx.collector_anomalies(conn, w)
+    active = cx.jobs_active_per_bucket(jobs, bucket_s)
+
+    if buckets:
+        present |= {"memory", "pressure", "swap"}
+    if jobs:
+        present.add("queue")
+    if top or any(j.get("peak_rss_sum") for j in jobs) or vm:
+        present.add("rss_sum")
+    if containers or vm:
+        present.add("docker")
+
+    title = "Daily" if kind == "daily" else "Weekly"
+    md: list[str] = [
+        f"# agentprof {title.lower()} report",
+        "",
+        f"- Window (UTC): `{w.start_utc}` → `{w.end_utc}`",
+        f"- Host: `{meta.get('host_id', 'local')}` · model `{meta.get('machine_model', 'unknown')}` · {ncpu} logical CPUs",
+        f"- Generated: `{clock.utc_now()}` · all data local; nothing leaves this machine.",
+        "",
+    ]
+
+    # 1. Coverage ------------------------------------------------------------------
+    host_used_core_s = sum((_avg(b.cpu) or 0) / 100.0 * ncpu * b.dt for b in buckets if b.cpu)
+    stored_s = pcpu["attributed_s"] + pcpu["unattributed_s"]
+    unattributed_s = max(0.0, host_used_core_s - stored_s)
+
+    def share(x: float) -> str:
+        return fp(100.0 * x / host_used_core_s) if host_used_core_s > 0 else DASH
+
+    sleep_gaps = [g for g in cov["gaps"] if g.get("cause") == "sleep"]
+    md += [
+        "## 1. Coverage",
+        "",
+        f"- Time with valid samples: **{fp(cov['pct_time_covered'])}** of the window "
+        f"({cov['samples']} host samples; {len(cov['gaps'])} gaps, {len(sleep_gaps)} of them sleep/wake; "
+        f"{cov['reboots']} reboot(s)). Gaps are shown as gaps, never interpolated.",
+        f"- Docker probe availability: {cov['docker_ok']}/{cov['docker_polls']} polls succeeded "
+        "(Docker stopped or idle is a normal state, not an error).",
+        f"- CPU accounting (core-seconds, share of host CPU used): job-attributed processes {share(pcpu['attributed_s'])}; "
+        f"other sampled processes {share(pcpu['unattributed_s'])}; "
+        f"**unattributed** (host CPU not seen in any stored process sample) {share(unattributed_s)}.",
+        f"- Collector self-cost: avg CPU {fp(cov['self_cpu_avg'], 2)} of one core, "
+        f"max RSS {fb(cov['self_rss_max'])}, cycle p50 {fn(cov['cycle_ms_p50'], 0)} ms / "
+        f"p99 {fn(cov['cycle_ms_p99'], 0)} ms.",
+        f"- Note: {L_SAMPLE_BOUNDARY}. Processes that start and exit between samples "
+        "(compiler invocations, `git`, `docker exec`) leave no process rows; their CPU is still "
+        "captured exactly in each job's rusage totals.",
+        "",
+    ]
+
+    # 2. Pressure timeline -----------------------------------------------------------
+    md += [
+        "## 2. Pressure timeline (hourly buckets, UTC)",
+        "",
+        f"`{L_PRESSURE}` is a heuristic built from {L_AVAILABLE}, compressor occupancy, "
+        f"compression rate and {L_SWAP_ACT}; macOS exposes no unprivileged pressure API. "
+        f"{L_SWAP_ACT.capitalize()} (swap-in/out deltas) is what indicates current memory pain; "
+        f"{L_SWAP_OCC} only shows what was swapped at some point since boot. "
+        f"Relationships between jobs and pressure are {L_OBSERVATIONAL}, not causal. "
+        f"Disk rates are host-level counters; attributing them to processes is {L_INFERENCE} "
+        "(per-process disk I/O is unsupported on macOS).",
+        "",
+    ]
+    if buckets:
+        rows = []
+        for b in buckets:
+            dt = b.dt or None
+            cats = active.get(b.start_utc, {})
+            rows.append(
+                [
+                    b.start_utc[5:16].replace("T", " "),
+                    f"{fn(_avg(b.cpu), 0)} / {fn(max(b.cpu) if b.cpu else None, 0)}",
+                    f"{fn(_avg(b.pressure), 0)} / {fn(max(b.pressure) if b.pressure else None, 0)}"
+                    + (" ⚠︎degraded" if "heuristic-available-only" in b.pressure_sources else ""),
+                    fb(min(b.avail) if b.avail else None),
+                    fb(max(b.compressor) if b.compressor else None),
+                    f"{fb(b.swapin)} / {fb(b.swapout)}" if b.have_swap_delta else DASH,
+                    fb(max(b.swap_used) if b.swap_used else None),
+                    (
+                        f"{b.disk_r / dt / 1e6:.1f} / {b.disk_w / dt / 1e6:.1f}"
+                        if (b.have_disk_delta and dt)
+                        else DASH
+                    ),
+                    ", ".join(f"{c}×{n}" for c, n in sorted(cats.items())) or DASH,
+                ]
+            )
+        md.append(
+            table(
+                [
+                    "Hour",
+                    "CPU avg/max %",
+                    f"{L_PRESSURE} avg/max",
+                    f"min {L_AVAILABLE}",
+                    "max compressor",
+                    f"{L_SWAP_ACT} in/out",
+                    f"max {L_SWAP_OCC}",
+                    "disk R/W MB/s",
+                    "jobs active",
+                ],
+                rows,
+            )
+        )
+    else:
+        md.append("_No host samples in this window._")
+    md.append("")
+
+    # 3. Jobs ------------------------------------------------------------------------
+    md += _jobs_section(jobs)
+
+    # 4. Top consumers ------------------------------------------------------------------
+    md += ["## 4. Top consumers outside any job", ""]
+    if top:
+        md.append(
+            table(
+                [
+                    "Process name",
+                    "CPU (core-s)",
+                    f"peak {L_RSS}",
+                    "peak footprint sum",
+                    "processes",
+                    L_HEURISTIC_VM,
+                ],
+                [
+                    [
+                        t["name"],
+                        fn(t["cpu_s"]),
+                        fb(t["peak_rss_sum"]),
+                        fb(t.get("peak_footprint_sum")),
+                        t["processes"],
+                        "yes" if t["docker_vm"] else "",
+                    ]
+                    for t in top
+                ],
+            )
+        )
+        md.append("")
+        md.append(
+            f"RSS includes shared pages, so any sum across processes is an upper bound — shown as {L_RSS}. "
+            "Footprint is macOS `phys_footprint` (Activity Monitor's \"Memory\"), closer to each process's "
+            "own cost; process names that are bare version numbers (e.g. `2.1.309`) are typically Claude Code."
+        )
+    else:
+        md.append("_No process samples outside jobs in this window._")
+    md.append("")
+
+    # 5. Docker -----------------------------------------------------------------------
+    md += [
+        "## 5. Docker",
+        "",
+        "Containers run inside the Docker VM, so container numbers and the VM's host-process "
+        f"numbers overlap. They are reported side by side and are {L_DOCKER}.",
+        "",
+    ]
+    if vm:
+        md.append(
+            table(
+                [
+                    L_HEURISTIC_VM + " host footprint",
+                    f"avg {L_RSS}",
+                    f"peak {L_RSS}",
+                    "CPU (core-s)",
+                ],
+                [
+                    [
+                        ", ".join(vm["processes"]),
+                        fb(vm["rss_sum_avg"]),
+                        fb(vm["rss_sum_peak"]),
+                        fn(vm["cpu_s"]),
+                    ]
+                ],
+            )
+        )
+        md.append("")
+    if containers:
+        md.append(
+            table(
+                ["Container", "Image", "CPU avg %", "CPU peak %", "Mem avg", "Mem peak", "Samples"],
+                [
+                    [
+                        c["name"],
+                        c["image"] or DASH,
+                        fn(c["cpu_avg"]),
+                        fn(c["cpu_peak"]),
+                        fb(c["mem_avg"]),
+                        fb(c["mem_peak"]),
+                        c["samples"],
+                    ]
+                    for c in containers
+                ],
+            )
+        )
+    elif not vm:
+        md.append("_No Docker data in this window (Docker absent, stopped, or disabled)._")
+    md.append("")
+
+    # 6. Anomalies ----------------------------------------------------------------------
+    md += ["## 6. Anomalies", ""]
+    items = []
+    for g in cov["gaps"][:20]:
+        items.append(
+            f"- Gap ({g.get('cause')}): {fs(g.get('gap_s'))} from `{g.get('from_utc')}` to `{g.get('to_utc')}`"
+        )
+    for c in cov["clock_adjustments"][:20]:
+        items.append(f"- clock_adjustment: {c.get('drift_s')} s at `{c.get('to_utc')}`")
+    if cov["reboots"]:
+        items.append(
+            f"- {cov['reboots']} reboot(s): samples are never joined across boot boundaries."
+        )
+    for a in anomalies[:20]:
+        items.append(
+            f"- collector {a['level']} [{a['component']}] {a['message']} ×{a['n']} (last `{a['last']}`)"
+        )
+    if unattributed_s > 0 and host_used_core_s > 0 and unattributed_s / host_used_core_s > 0.3:
+        items.append(
+            f"- High unattributed CPU share ({share(unattributed_s)}): short-lived or below-threshold processes dominate."
+        )
+    md += items or ["_None._"]
+    md.append("")
+
+    # Metric availability --------------------------------------------------------------
+    md += [
+        "## Metric availability on this host",
+        "",
+        table(
+            ["Metric", "Status"],
+            [
+                ["Per-process disk I/O", f"{L_UNSUPPORTED} on macOS — absent, not zero"],
+                [
+                    "Disk busy time / utilization %",
+                    f"{L_UNSUPPORTED} on macOS — host read/write time deltas only (estimate)",
+                ],
+                ["CPU pressure stall (PSI)", f"{L_UNSUPPORTED} on macOS (Linux-only)"],
+                ["Memory pressure level", f"no unprivileged API — `{L_PRESSURE}` instead"],
+                [
+                    "Available memory",
+                    f"{L_AVAILABLE}: macOS reports inactive + free (conservative)",
+                ],
+                ["Involuntary context switches", f"{L_UNSUPPORTED} on macOS (always 0)"],
+            ],
+        ),
+        "",
+    ]
+
+    if kind == "weekly":
+        present.add("offload")
+        md += _weekly_sections(jobs, buckets, cov, top, containers, w, cfg)
+
+    text = "\n".join(md).rstrip() + "\n"
+    problems = lint(text, present)
+    if problems:
+        text += "\n## Report lint warnings\n\n" + "\n".join(f"- {p}" for p in problems) + "\n"
+    return Report(kind=kind, window=w, markdown=text, present=present, lint_problems=problems)
+
+
+def _jobs_section(jobs: list[dict]) -> list[str]:
+    md = ["## 3. Jobs by category", ""]
+    if not jobs:
+        return [*md, "_No wrapped jobs in this window._", ""]
+    by_cat: dict[str, list[dict]] = defaultdict(list)
+    for j in jobs:
+        by_cat[j["category"]].append(j)
+    rows = []
+    for cat, js in sorted(by_cat.items(), key=lambda kv: -len(kv[1])):
+        q = [j["queue_s"] for j in js if j.get("queue_s") is not None]
+        e = [j["exec_s"] for j in js if j.get("exec_s") is not None]
+        t = [j["turnaround_s"] for j in js if j.get("turnaround_s") is not None]
+        ivs = [iv for j in js if (iv := cx.job_interval(j))]
+        outcomes = Counter(j.get("outcome") or "running" for j in js)
+        rows.append(
+            [
+                cat,
+                len(js),
+                cx.max_concurrency(ivs),
+                f"{fs(cx.pct(q, 50))} / {fs(cx.pct(q, 90))}",
+                f"{fs(cx.pct(e, 50))} / {fs(cx.pct(e, 90))}",
+                f"{fs(cx.pct(t, 50))} / {fs(cx.pct(t, 90))}",
+                ", ".join(f"{k} {v}" for k, v in outcomes.most_common()),
+            ]
+        )
+    md.append(
+        table(
+            [
+                "Category",
+                "Jobs",
+                "Max concurrent",
+                "Queue wait p50/p90",
+                "Execution p50/p90",
+                "Turnaround p50/p90",
+                "Outcomes",
+            ],
+            rows,
+        )
+    )
+    md += [
+        "",
+        "Queue wait = requested → granted when the limiter reports a `granted` event, "
+        "otherwise requested → started. Per-job values; overlapping waits are not summed "
+        f"(summed waits would be {L_QUEUE_OVERLAP}).",
+        "",
+    ]
+    return md
+
+
+def _weekly_sections(jobs, buckets, cov, top, containers, w, cfg: Config) -> list[str]:
+    md: list[str] = []
+    days = max(w.seconds / 86400.0, 1e-9)
+
+    # 7. Turnaround decomposition ------------------------------------------------------
+    md += ["## 7. Turnaround decomposition", ""]
+    by_cat: dict[str, list[dict]] = defaultdict(list)
+    for j in jobs:
+        by_cat[j["category"]].append(j)
+    rows = []
+    for cat, js in sorted(by_cat.items()):
+        q = [j["queue_s"] for j in js if j.get("queue_s") is not None]
+        e = [j["exec_s"] for j in js if j.get("exec_s") is not None]
+        infra = [j for j in js if j.get("outcome") == "infra_failure"]
+        mq, me = cx.median(q), cx.median(e)
+        rows.append(
+            [
+                cat,
+                len(js),
+                fs(mq),
+                fs(me),
+                f"{len(infra)} ({fs(sum(j.get('turnaround_s') or 0 for j in infra))})",
+                fp(100.0 * mq / (mq + me)) if (mq is not None and me and (mq + me) > 0) else DASH,
+            ]
+        )
+    md.append(
+        table(
+            [
+                "Category",
+                "Jobs",
+                "Median queue",
+                "Median execution",
+                "Infra failures (time)",
+                "Queue share of median turnaround",
+            ],
+            rows,
+        )
+        if rows
+        else "_No jobs._"
+    )
+    md += [
+        "",
+        f"**Summed queue delays across concurrent jobs overlap and are {L_QUEUE_OVERLAP}.** "
+        "This report therefore shows per-job medians and the distribution of how many jobs were "
+        "waiting at once, never a summed 'time saved' figure.",
+        "",
+    ]
+    dist = cx.waiting_distribution(jobs)
+    if dist:
+        md.append(
+            table(
+                ["Jobs waiting simultaneously (at a request)", "Occurrences"],
+                [[k, v] for k, v in dist.items()],
+            )
+        )
+        md.append("")
+
+    # 8. Resource-heavy jobs ------------------------------------------------------------
+    md += ["## 8. Resource-heavy jobs", ""]
+    heavy = sorted(
+        jobs, key=lambda j: -((j.get("rusage_cpu_s") or 0) + (j.get("attributed_cpu_s") or 0))
+    )[:15]
+    if heavy:
+        md.append(
+            table(
+                [
+                    "Job",
+                    "Category",
+                    "Repo",
+                    "Execution",
+                    "CPU (rusage, exact)",
+                    "CPU (sampled)",
+                    f"peak {L_RSS}",
+                    "Coverage confidence",
+                ],
+                [
+                    [
+                        j["job_id"][:8],
+                        j["category"],
+                        j.get("repo_label") or DASH,
+                        fs(j.get("exec_s")),
+                        fs(j.get("rusage_cpu_s")),
+                        fs(j.get("attributed_cpu_s")),
+                        fb(j.get("peak_rss_sum")),
+                        fp(100 * j["coverage"], 0)
+                        if j.get("coverage") is not None
+                        else ("not sampled" if not j.get("sampled") else DASH),
+                    ]
+                    for j in heavy
+                ],
+            )
+        )
+        md += [
+            "",
+            "Coverage confidence = sampled CPU of the job's processes ÷ exact rusage CPU. Low values "
+            "mean most work happened in short-lived processes between samples.",
+        ]
+    else:
+        md.append("_No jobs._")
+    md.append("")
+
+    # 9. Offload candidates ------------------------------------------------------------
+    o = cfg.offload
+    cands = offload.rank(jobs, days, o)
+    md += [
+        "## 9. Ranked offload candidates",
+        "",
+        f"Every row is a **{L_CANDIDATE}**, not a demonstrated speedup. Local telemetry cannot predict "
+        "remote performance; it only ranks what is worth testing remotely.",
+        f"Weights: frequency {o.w_frequency}, queue delay {o.w_queue_delay}, resources {o.w_resource}, "
+        f"setup overhead {o.w_setup_overhead}, dependency complexity {o.w_dependency}, OS/arch {o.w_os_arch}, "
+        f"local coupling {o.w_local_coupling} (configurable in `[offload]`).",
+        "",
+    ]
+    if cands:
+        md.append(
+            table(
+                [
+                    "Rank",
+                    "Category",
+                    "Score",
+                    "Freq",
+                    "Queue share",
+                    "Resource share",
+                    "Setup penalty",
+                    "Dep. complexity",
+                    "OS/arch",
+                    "Local coupling",
+                    "Unresolved",
+                    "Status",
+                ],
+                [
+                    [
+                        i + 1,
+                        c.category,
+                        f"{c.score:.3f}",
+                        c.factors["frequency"],
+                        c.factors["queue_delay_share"],
+                        c.factors["resource_share"],
+                        c.factors["setup_overhead"],
+                        c.factors["dependency_complexity"],
+                        c.factors["os_arch_compatibility"],
+                        c.factors["local_coupling"],
+                        ", ".join(c.unresolved) or DASH,
+                        L_CANDIDATE,
+                    ]
+                    for i, c in enumerate(cands)
+                ],
+            )
+        )
+    else:
+        md.append("_No jobs to rank._")
+    md.append("")
+
+    # 10. Host comparison evidence ------------------------------------------------------
+    sig = signatures(jobs, buckets, top)
+    md += [
+        "## 10. Host comparison evidence",
+        "",
+        f"Measured signatures (all {L_OBSERVATIONAL}; only the experiments below can support causal claims):",
+        "",
+        table(
+            ["Signal", "Measured", "Reading"],
+            [
+                [
+                    "CPU: share of hours with avg CPU ≥ 85%",
+                    fp(sig["cpu_hot_share"]),
+                    "high → CPU-limited signature",
+                ],
+                ["CPU: p90 of hourly avg CPU", fp(sig["cpu_p90"]), ""],
+                [
+                    f"Memory: hours with {L_SWAP_ACT} > 0",
+                    fp(sig["swap_active_share"]),
+                    "high → memory-limited signature",
+                ],
+                [
+                    f"Memory: total {L_SWAP_ACT} in/out",
+                    f"{fb(sig['swapin_total'])} / {fb(sig['swapout_total'])}",
+                    "",
+                ],
+                ["Memory: compressor growth (max − min)", fb(sig["compressor_growth"]), ""],
+                [
+                    "Disk: peak hourly read+write MB/s",
+                    fn(sig["disk_peak_mbs"]),
+                    f"host-level; attribution is {L_INFERENCE}",
+                ],
+                ["Queue: median per-job wait (all categories)", fs(sig["median_queue"]), ""],
+                [
+                    "Idle large processes (≈0 CPU, peak RSS ≥ 1 GiB)",
+                    str(sig["idle_large"]),
+                    "high → cleanup, not hardware",
+                ],
+            ],
+        ),
+        "",
+        "**What this data can support:** which resource shows strain *while* jobs run, which job categories "
+        "wait most, and what is resident in the background.",
+        "",
+        "**What it cannot support:** how much faster jobs would run with more RAM or on a second host. "
+        "That requires the controlled comparison below.",
+        "",
+    ]
+
+    # 11. Experiment plan --------------------------------------------------------------
+    md += experiment_plan(sig)
+    return md
+
+
+def signatures(jobs, buckets, top) -> dict:
+    hourly_cpu = [_avg(b.cpu) for b in buckets if b.cpu]
+    swap_hours = [b for b in buckets if b.have_swap_delta]
+    comp = [c for b in buckets for c in b.compressor]
+    disk = [((b.disk_r + b.disk_w) / b.dt / 1e6) for b in buckets if b.have_disk_delta and b.dt]
+    return {
+        "cpu_hot_share": (100.0 * sum(1 for c in hourly_cpu if c >= 85) / len(hourly_cpu))
+        if hourly_cpu
+        else None,
+        "cpu_p90": cx.pct(hourly_cpu, 90),
+        "swap_active_share": (
+            100.0 * sum(1 for b in swap_hours if (b.swapin + b.swapout) > 0) / len(swap_hours)
+        )
+        if swap_hours
+        else None,
+        "swapin_total": sum(b.swapin for b in swap_hours) if swap_hours else None,
+        "swapout_total": sum(b.swapout for b in swap_hours) if swap_hours else None,
+        "compressor_growth": (max(comp) - min(comp)) if comp else None,
+        "disk_peak_mbs": max(disk) if disk else None,
+        "median_queue": cx.median([j["queue_s"] for j in jobs if j.get("queue_s") is not None]),
+        "idle_large": sum(
+            1 for t in top if t["cpu_s"] < 1.0 and (t["peak_rss_sum"] or 0) >= 1024**3
+        ),
+    }
+
+
+def experiment_plan(sig: dict | None = None) -> list[str]:
+    sig = sig or {}
+    return [
+        "## Proposed next experiment (controlled comparison, run manually)",
+        "",
+        "agentprof only measures. Nothing here raises the pytest limit beyond six, kills processes, or "
+        "changes resource limits. Run each cell ≥ 5 times in A-B-B-A-A-B order on a clean `git status` "
+        "at the same HEAD; report median and IQR, not mean.",
+        "",
+        table(
+            ["Cell", "Condition", "What it shows", "Status"],
+            [
+                [
+                    "E1 Baseline",
+                    "Representative pytest job set at the existing allowed concurrency, Docker services up",
+                    "Reference point",
+                    "not yet run",
+                ],
+                [
+                    "E2 Isolated",
+                    "Same jobs, serial (limit 1), no Docker services",
+                    "Per-job best case; contention vs inherent",
+                    "not yet run",
+                ],
+                [
+                    "E3 No-Docker",
+                    "E1 with Docker services stopped",
+                    "Shared-dependency bottleneck share",
+                    "not yet run",
+                ],
+                [
+                    "E4 Cold-cache",
+                    "E2 immediately after reboot",
+                    "How much warm caches hide",
+                    "not yet run",
+                ],
+                [
+                    "E5 Memory-headroom",
+                    "E1 plus a manually started, plainly visible allocation (e.g. 40 GB)",
+                    "Whether turnaround degrades with compressor/swap activity at equal CPU",
+                    "not yet run",
+                ],
+            ],
+        ),
+        "",
+        "Decision table (measured values from this report where available):",
+        "",
+        table(
+            ["Signature", "Diagnosis", "Measured so far"],
+            [
+                [
+                    "E1 queue delay high + CPU near 100% + E2 faster per job",
+                    "CPU-limited: more cores (second host) helps more than RAM",
+                    f"CPU p90 {fp(sig.get('cpu_p90'))}, median queue {fs(sig.get('median_queue'))}",
+                ],
+                [
+                    "Compressor growth, swap-in deltas > 0, CPU not saturated, E5 degrades",
+                    "Memory-limited: more RAM (or fewer resident processes)",
+                    f"compressor growth {fb(sig.get('compressor_growth'))}, swap-active hours {fp(sig.get('swap_active_share'))}",
+                ],
+                [
+                    "Disk MB/s high during jobs, CPU moderate, large read+write time deltas",
+                    "Disk contention",
+                    f"peak disk {fn(sig.get('disk_peak_mbs'))} MB/s",
+                ],
+                [
+                    "Queue delay concentrated on Docker/DB categories while CPU idle",
+                    "Shared dependency bottleneck: offload the service or category",
+                    "see §7",
+                ],
+                [
+                    "Long-lived ~0 CPU large-RSS processes; high unattributed usage",
+                    "Idle/abandoned processes: cleanup, not hardware",
+                    f"{sig.get('idle_large', DASH)} idle large process groups",
+                ],
+                [
+                    "No signature (all cells similar)",
+                    "Limit of six may be conservative for stability reasons not visible in metrics",
+                    DASH,
+                ],
+            ],
+        ),
+        "",
+    ]

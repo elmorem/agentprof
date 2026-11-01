@@ -1,0 +1,257 @@
+"""§I.13 report lint + golden-file snapshots for daily/weekly reports.
+
+Regenerate goldens with: ``UPDATE_GOLDEN=1 pytest tests/test_report.py``.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from agentprof import clock, config
+from agentprof.analysis import report
+
+GOLDEN = Path(__file__).parent / "golden"
+NOW = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
+S = 1_000_000_000
+
+
+def ts(dt: datetime) -> str:
+    return clock.format_utc(int(dt.timestamp() * S))
+
+
+def seed(store) -> None:
+    c = store.conn
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('logical_cpus', '10')")
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('machine_model', 'TestMac1,1')")
+    start = NOW - timedelta(hours=3)
+    store.begin()
+    swapin = compress = dr = dw = 0
+    for i in range(0, 3 * 3600, 5):
+        t = start + timedelta(seconds=i)
+        if 3600 <= i < 3600 + 600:
+            continue  # a 10-minute sleep gap
+        hot = 7200 <= i < 9000
+        swapin += (4 * 2**20) if hot else 0
+        compress += 2000 if hot else 10
+        dr += 5_000_000
+        dw += 9_000_000
+        store.insert_host_sample(
+            {
+                "ts_utc": ts(t),
+                "mono_ns": i * S,
+                "seq": i,
+                "boot_id": 1,
+                "cpu_percent": 92.0 if hot else 35.0,
+                "cpu_percent_max_core": 100.0,
+                "mem_total_u64": 64 * 2**30,
+                "mem_available_u64": (6 if hot else 24) * 2**30,
+                "swap_total_u64": 9 * 2**30,
+                "swap_used_u64": 8 * 2**30,
+                "swapin_bytes_cum_u64": swapin,
+                "swapout_bytes_cum_u64": swapin // 2,
+                "compressor_bytes_u64": (14 if hot else 10) * 2**30,
+                "compress_cum_u64": compress,
+                "disk_read_bytes_cum_u64": dr,
+                "disk_write_bytes_cum_u64": dw,
+                "disk_read_ms_cum_u64": i,
+                "disk_write_ms_cum_u64": i,
+                "pressure_index": 60.0 if hot else 15.0,
+                "pressure_source": "heuristic",
+            }
+        )
+        store.insert_coverage(
+            {
+                "ts_utc": ts(t),
+                "mono_ns": i * S,
+                "cycle_ms": 20 + (i % 7),
+                "self_cpu_percent_since_start": 0.6,
+                "self_rss_u64": 90 * 2**20,
+                "docker_ok": 1 if i % 15 == 0 else None,
+            }
+        )
+    store.insert_coverage(
+        {
+            "ts_utc": ts(start + timedelta(seconds=4200)),
+            "mono_ns": 4200 * S,
+            "gaps_json": '[{"kind": "gap", "cause": "sleep", "gap_s": 600.0, "asleep_s": 600.0, '
+            f'"from_utc": "{ts(start + timedelta(seconds=3595))}", "to_utc": "{ts(start + timedelta(seconds=4200))}"}}]',
+        }
+    )
+    # Jobs: 6 pytest (queued), 2 dotnet-build, 1 infra failure.
+    jobs = []
+    for k in range(9):
+        cat = "pytest" if k < 6 else ("dotnet-build" if k < 8 else "pytest")
+        req = start + timedelta(minutes=120 + k * 2)
+        wait = 0.2 if k < 2 else 30.0 + k
+        run = 90.0 if cat == "pytest" else 200.0
+        outcome = "infra_failure" if k == 8 else ("failure" if k == 3 else "success")
+        jid = f"{k:08d}-0000-4000-8000-000000000000"
+        jobs.append(jid)
+        sta = req + timedelta(seconds=wait)
+        fin = sta + timedelta(seconds=run)
+        r_ns = int((req - start).total_seconds() * S)
+        c.execute(
+            "INSERT INTO job (job_id, host_id, requested_ts_utc, requested_mono_ns, started_ts_utc, started_mono_ns, "
+            "finished_ts_utc, finished_mono_ns, outcome, exit_code, category, repo_label, pgid, "
+            "rusage_children_user_s, rusage_children_sys_s, limiter_wait_s) VALUES (?, 'test-host', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'duxre', ?, ?, ?, ?)",
+            (
+                jid,
+                ts(req),
+                r_ns,
+                ts(sta),
+                r_ns + int(wait * S),
+                ts(fin),
+                r_ns + int((wait + run) * S),
+                outcome,
+                0 if outcome == "success" else (127 if k == 8 else 1),
+                cat,
+                1000 + k,
+                run * 2.0,
+                run * 0.2,
+                wait,
+            ),
+        )
+        for j in range(0, int(run), 5):
+            t = sta + timedelta(seconds=j)
+            store.insert_process_samples(
+                [
+                    {
+                        "ts_utc": ts(t),
+                        "mono_ns": 0,
+                        "boot_id": 1,
+                        "pid": 1000 + k,
+                        "ctime_mono_ns": k,
+                        "pgid": 1000 + k,
+                        "name": "python3.12" if cat == "pytest" else "dotnet",
+                        "cpu_user_s": j * 1.5,
+                        "cpu_system_s": j * 0.1,
+                        "rss_u64": 800 * 2**20,
+                        "phys_footprint_u64": 500 * 2**20,
+                        "job_id": jid,
+                        "attribution": "pgid",
+                        "uss_sampled": 0,
+                    }
+                ]
+            )
+    for i in range(0, 3 * 3600, 60):
+        t = start + timedelta(seconds=i)
+        store.insert_process_samples(
+            [
+                {
+                    "ts_utc": ts(t),
+                    "mono_ns": 0,
+                    "boot_id": 1,
+                    "pid": 50,
+                    "ctime_mono_ns": 1,
+                    "pgid": 50,
+                    "name": "com.apple.Virtualization.VirtualMachine",
+                    "cpu_user_s": i * 0.05,
+                    "cpu_system_s": 0,
+                    "rss_u64": 4 * 2**30,
+                    "phys_footprint_u64": 6 * 2**30,
+                    "attribution": "none",
+                    "uss_sampled": 0,
+                },
+                {
+                    "ts_utc": ts(t),
+                    "mono_ns": 0,
+                    "boot_id": 1,
+                    "pid": 60,
+                    "ctime_mono_ns": 1,
+                    "pgid": 60,
+                    "name": "2.1.309",
+                    "cpu_user_s": i * 0.01,
+                    "cpu_system_s": 0,
+                    "rss_u64": 700 * 2**20,
+                    "phys_footprint_u64": 400 * 2**20,
+                    "attribution": "none",
+                    "uss_sampled": 0,
+                },
+                {
+                    "ts_utc": ts(t),
+                    "mono_ns": 0,
+                    "boot_id": 1,
+                    "pid": 70,
+                    "ctime_mono_ns": 1,
+                    "pgid": 70,
+                    "name": "idle-server",
+                    "cpu_user_s": 0.1,
+                    "cpu_system_s": 0,
+                    "rss_u64": 2 * 2**30,
+                    "phys_footprint_u64": 2 * 2**30,
+                    "attribution": "none",
+                    "uss_sampled": 0,
+                },
+            ]
+        )
+        if i % 15 == 0:
+            store.insert_container_samples(
+                [
+                    {
+                        "ts_utc": ts(t),
+                        "mono_ns": 0,
+                        "container_id": "abc",
+                        "container_name": "pg-main",
+                        "image": "postgis/postgis",
+                        "cpu_percent": 3.0 + (i % 5),
+                        "mem_usage_u64": 300 * 2**20,
+                    }
+                ]
+            )
+    store.log("warn", "docker", "docker ok -> unavailable", {"reason": "x"})
+    store.commit()
+
+
+@pytest.fixture
+def seeded(store, monkeypatch):
+    monkeypatch.setattr(clock, "utc_now", lambda: "2026-10-31T12:00:00.000000Z")
+    seed(store)
+    return store
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+def test_report_lint_clean(seeded, kind):
+    rep = report.build(seeded.conn, config.load(), kind=kind, now=NOW)
+    assert rep.lint_problems == [], rep.lint_problems
+    assert "Report lint warnings" not in rep.markdown
+    for flag in ("memory", "pressure", "rss_sum", "docker", "swap", "queue"):
+        assert flag in rep.present
+
+
+@pytest.mark.parametrize("kind", ["daily", "weekly"])
+def test_golden(seeded, kind):
+    rep = report.build(seeded.conn, config.load(), kind=kind, now=NOW)
+    path = GOLDEN / f"{kind}.md"
+    if os.environ.get("UPDATE_GOLDEN") == "1" or not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(rep.markdown)
+    assert rep.markdown == path.read_text()
+
+
+def test_weekly_contents(seeded):
+    md = report.build(seeded.conn, config.load(), kind="weekly", now=NOW).markdown
+    assert "candidate for an experiment" in md
+    assert "NOT user wall-clock saved" in md
+    assert "## Proposed next experiment" in md and "E5 Memory-headroom" in md
+    assert "infra_failure" in md or "Infra failures" in md
+    # Docker VM and containers adjacent, never summed into a total.
+    assert "never summed" in md and "total docker" not in md.lower()
+
+
+def test_lint_detects_missing_labels_and_causal_language():
+    problems = report.lint("# r\nsome text\n", {"memory", "rss_sum", "offload"})
+    assert any("available memory (estimate)" in p for p in problems)
+    assert any("RSS sum (upper bound)" in p for p in problems)
+    assert any("candidate for an experiment" in p for p in problems)
+    bad = "available memory (estimate)\nThis proves a 2x speedup.\n## Proposed next experiment\nproves"
+    assert any("causal" in p for p in report.lint(bad, {"memory"}))
+
+
+def test_empty_db_report_is_still_lint_clean(store):
+    rep = report.build(store.conn, config.load(), kind="weekly", now=NOW)
+    assert rep.lint_problems == []
+    assert "No wrapped jobs" in rep.markdown

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  agentprof collector LaunchAgent (template; rendered by `agentprof start`).
+  User-level only: no root, no admin.
+  KeepAlive/SuccessfulExit=false: restarted after a crash (throttled to 30 s), but a clean
+  exit - including the collector disabling itself after 5 crashes in 10 minutes - is not.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${python}</string>
+    <string>-m</string>
+    <string>agentprof</string>
+    <string>collect</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AGENTPROF_HOME</key>
+    <string>${home}</string>
+    <key>PATH</key>
+    <string>${path}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${logs}/collector.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${logs}/collector.err.log</string>
+</dict>
+</plist>

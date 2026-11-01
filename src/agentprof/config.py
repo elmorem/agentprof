@@ -1,0 +1,218 @@
+"""Configuration (spec §E.2): dataclass defaults <- config.toml <- environment overrides.
+
+Environment overrides: ``AGENTPROF_HOME``, ``AGENTPROF_CONFIG``, and
+``AGENTPROF_INTERVAL_HOST`` / ``AGENTPROF_INTERVAL_PROC`` / ``AGENTPROF_INTERVAL_DOCKER``
+(seconds). There are no secrets, tokens or credentials in this tool by design.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+from agentprof import paths
+from agentprof.jobs.outcome import merged_rules
+
+
+@dataclass
+class InterestingConfig:
+    min_cpu_percent: float = 1.0
+    min_rss_mb: float = 200.0
+
+
+@dataclass
+class CollectConfig:
+    host_interval_s: float = 5.0
+    proc_interval_s: float = 5.0
+    uss_every_n: int = 3
+    idle_every_n: int = 12
+    docker_interval_s: float = 15.0
+    docker_max_backoff_s: float = 300.0
+    docker_enabled: bool = True
+    interesting: InterestingConfig = field(default_factory=InterestingConfig)
+
+
+@dataclass
+class PrivacyConfig:
+    argv_level: str = "category"
+    store_cmdline: bool = False
+    redact_patterns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class StorageConfig:
+    retention_days_samples: int = 14
+    retention_days_jobs: int = 90
+    retention_days_log: int = 30
+    max_db_mb: int = 2000
+    spool_keep_days: int = 7
+    prune_every_h: float = 6.0
+
+
+@dataclass
+class ReportConfig:
+    daily_hour_local: int = 7
+
+
+@dataclass
+class OffloadConfig:
+    """Weights for the offload-candidate score (spec §G.3)."""
+
+    w_frequency: float = 0.15
+    w_queue_delay: float = 0.20
+    w_resource: float = 0.20
+    w_setup_overhead: float = 0.10
+    w_dependency: float = 0.15
+    w_os_arch: float = 0.10
+    w_local_coupling: float = 0.10
+    # Per-category hints, e.g. {"pytest": {"dependency_complexity": 0.6}}. Unknown -> 0.5,
+    # flagged "unresolved" in the report.
+    category_hints: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+@dataclass
+class DiscoveryConfig:
+    dev_roots: list[str] = field(
+        default_factory=lambda: ["~/dev", "~/_code", "~/code", "~/src", "~/Projects"]
+    )
+    max_repos: int = 200
+
+
+@dataclass
+class Config:
+    collect: CollectConfig = field(default_factory=CollectConfig)
+    privacy: PrivacyConfig = field(default_factory=PrivacyConfig)
+    storage: StorageConfig = field(default_factory=StorageConfig)
+    report: ReportConfig = field(default_factory=ReportConfig)
+    offload: OffloadConfig = field(default_factory=OffloadConfig)
+    discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
+    outcome: dict = field(default_factory=lambda: merged_rules(None))
+    categories_extra: dict[str, str] = field(default_factory=dict)
+    source: str | None = None  # path the config was loaded from, if any
+
+    # Convenience paths -------------------------------------------------------------
+    @property
+    def home(self) -> Path:
+        return paths.home()
+
+    @property
+    def db_path(self) -> Path:
+        return paths.db_path()
+
+    @property
+    def spool_dir(self) -> Path:
+        return paths.spool_dir()
+
+    @property
+    def reports_dir(self) -> Path:
+        return paths.reports_dir()
+
+    @property
+    def logs_dir(self) -> Path:
+        return paths.logs_dir()
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d.pop("source", None)
+        return d
+
+
+def _apply(obj, data: dict) -> None:
+    """Overlay TOML table ``data`` onto dataclass ``obj``; unknown keys are ignored."""
+    by_name = {f.name: f for f in fields(obj)}
+    for key, value in data.items():
+        if key not in by_name:
+            continue
+        current = getattr(obj, key)
+        if hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
+            _apply(current, value)
+        elif isinstance(current, bool):
+            setattr(obj, key, bool(value))
+        elif isinstance(current, float) and isinstance(value, (int, float)):
+            setattr(obj, key, float(value))
+        elif isinstance(current, int) and isinstance(value, int):
+            setattr(obj, key, int(value))
+        else:
+            setattr(obj, key, value)
+
+
+def load(path: Path | None = None) -> Config:
+    cfg = Config()
+    path = path or paths.config_path()
+    if path.exists():
+        with open(path, "rb") as fh:
+            data = tomllib.load(fh)
+        cfg.source = str(path)
+        for section in ("collect", "privacy", "storage", "report", "offload", "discovery"):
+            if isinstance(data.get(section), dict):
+                _apply(getattr(cfg, section), data[section])
+        cfg.outcome = merged_rules(data.get("outcome"))
+        cfg.categories_extra = dict((data.get("categories") or {}).get("extra") or {})
+    for env_name, attr in (
+        ("AGENTPROF_INTERVAL_HOST", "host_interval_s"),
+        ("AGENTPROF_INTERVAL_PROC", "proc_interval_s"),
+        ("AGENTPROF_INTERVAL_DOCKER", "docker_interval_s"),
+    ):
+        raw = os.environ.get(env_name)
+        if raw:
+            try:
+                setattr(cfg.collect, attr, max(0.2, float(raw)))
+            except ValueError:
+                pass
+    if cfg.privacy.argv_level not in ("category", "normalized", "none"):
+        cfg.privacy.argv_level = "category"  # fail closed
+    return cfg
+
+
+DEFAULT_TOML = """\
+# agentprof configuration. Every key is optional; defaults shown.
+
+[collect]
+host_interval_s = 5          # starting hypothesis; tune from `agentprof doctor --overhead`
+proc_interval_s = 5
+uss_every_n = 3              # USS every 3rd proc cycle (cost control)
+idle_every_n = 12            # idle-but-large processes stored every 12th proc cycle (1/min)
+docker_interval_s = 15
+docker_enabled = true
+
+[collect.interesting]
+# full detail only for processes above thresholds (or attributed to a job)
+min_cpu_percent = 1.0
+min_rss_mb = 200
+
+[privacy]
+argv_level = "category"     # "category" (default) | "normalized" (opt-in) | "none"
+store_cmdline = false        # requires explicit opt-in
+redact_patterns = []         # extra regexes; matched values replaced with [REDACTED]
+
+[storage]
+retention_days_samples = 14
+retention_days_jobs = 90
+max_db_mb = 2000
+spool_keep_days = 7
+
+[report]
+daily_hour_local = 7
+
+[outcome]
+infra_exit_codes = [126, 127]
+cancel_signals = ["SIGINT", "SIGTERM", "SIGHUP", "SIGKILL", "SIGQUIT"]
+
+[outcome.category_exit_codes.pytest]
+"2" = "cancelled"            # pytest: interrupted
+"3" = "infra_failure"        # pytest: internal error
+"4" = "infra_failure"        # pytest: usage error
+
+[categories.extra]
+# map a tool basename to a category, e.g. runtests = "pytest"
+"""
+
+
+def write_default(path: Path | None = None) -> Path:
+    path = path or paths.config_path()
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DEFAULT_TOML, encoding="utf-8")
+    return path
