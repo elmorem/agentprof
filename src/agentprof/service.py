@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from string import Template
 from xml.sax.saxutils import escape
@@ -66,26 +67,50 @@ def is_loaded() -> bool:
     return _launchctl("print", f"{_domain()}/{LABEL}").returncode == 0
 
 
+def _wait(pred, timeout: float = 5.0, interval: float = 0.1) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(interval)
+    return pred()
+
+
 def start() -> tuple[bool, str]:
-    """Idempotent: install (if needed) and start the LaunchAgent."""
+    """Idempotent: install (if needed), start the LaunchAgent, and verify it is running.
+
+    `launchctl bootout` completes asynchronously, so right after `stop` the job can still look
+    loaded while launchd tears it down; a kickstart then hits a dying job and the agent ends up
+    unloaded. Therefore: wait out any teardown, bootstrap if not loaded, and confirm the state.
+    """
     if shutil.which("launchctl") is None:
         return False, "launchctl not found (macOS only); use `agentprof start --foreground`"
     plist = install()
+    if is_loaded() and state().get("state") == "running":
+        return True, f"{LABEL} already running"
     if is_loaded():
-        r = _launchctl("kickstart", f"{_domain()}/{LABEL}")
-    else:
+        _launchctl("kickstart", f"{_domain()}/{LABEL}")
+        if _wait(lambda: state().get("state") == "running", timeout=3.0):
+            return True, f"started {LABEL}"
+        _wait(lambda: not is_loaded(), timeout=5.0)  # it was being torn down
+    if not is_loaded():
         r = _launchctl("bootstrap", _domain(), str(plist))
-    if r.returncode != 0:
-        return False, (r.stderr or r.stdout).strip()
-    return True, f"started {LABEL}"
+        if r.returncode != 0:
+            return False, (r.stderr or r.stdout).strip()
+    if _wait(lambda: state().get("state") == "running", timeout=5.0):
+        return True, f"started {LABEL}"
+    return False, f"{LABEL} did not reach the running state: {state()}"
 
 
 def stop() -> tuple[bool, str]:
+    """Stop the LaunchAgent and wait until launchd has finished removing it."""
     if not is_loaded():
         return True, "not running"
     r = _launchctl("bootout", f"{_domain()}/{LABEL}")
-    if r.returncode != 0:
+    if r.returncode != 0 and is_loaded():
         return False, (r.stderr or r.stdout).strip()
+    if not _wait(lambda: not is_loaded(), timeout=10.0):
+        return False, f"{LABEL} still loaded after bootout"
     return True, f"stopped {LABEL}"
 
 
