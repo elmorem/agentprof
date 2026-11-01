@@ -294,11 +294,37 @@ def test_rejection_backoff_attribution(seeded):
     sec = md.split("## 3b. Limiter rejections", 1)[1].split("## 4.", 1)[0]
     assert "| Rejections (all reasons) | 8 |" in sec
     assert "| By reason | concurrency 7, workers 1 |" in sec
-    assert "| Jobs delayed by concurrency rejections | 3 |" in sec
+    assert "| Jobs delayed by concurrency / memory-pressure rejections | 3 |" in sec
     assert "| rejection back-off per delayed job p50 / p90 | 90.0 s / 90.0 s |" in sec
     assert "| Rejections per delayed job (median) | 2.0 |" in sec
     assert "abandoned or retried elsewhere) | 1 |" in sec
     assert "8 concurrent runs × 2 xdist workers" in sec
+
+
+def test_memory_pressure_rejection_counts_as_backoff(store):
+    """A memory_pressure refusal delays the next job from the same session like concurrency."""
+    from agentprof.analysis import correlate as cx
+
+    job = {
+        "job_id": "j",
+        "category": "pytest",
+        "claude_session_hash": "s",
+        "requested_mono_ns": 100 * S,
+        "requested_ts_utc": ts(NOW),
+        "limiter_wait_s": 0.5,
+    }
+    gate = {
+        "id": 1,
+        "reason": "memory_pressure",
+        "category": "pytest",
+        "claude_session_hash": "s",
+        "mono_ns": 40 * S,
+        "ts_utc": ts(NOW - timedelta(seconds=60)),
+    }
+    other = {**gate, "id": 2, "reason": "workers"}
+    res = cx.attach_rejection_backoff([job], [gate, other], window_s=900)
+    assert job["backoff_s"] == 60.0 and job["rejections"] == 1 and job["queue_s"] == 60.5
+    assert res["by_reason"] == {"memory_pressure": 1, "workers": 1}
 
 
 def test_restart_forensics(seeded):

@@ -486,14 +486,14 @@ def _rejections_section(rej: dict, gates: list[dict], cfg: Config) -> list[str]:
                 ["Rejections (all reasons)", len(gates)],
                 ["By reason", ", ".join(f"{k} {v}" for k, v in rej["by_reason"].items())],
                 ["Sessions affected", rej["sessions"]],
-                ["Jobs delayed by concurrency rejections", len(delayed)],
+                ["Jobs delayed by concurrency / memory-pressure rejections", len(delayed)],
                 [
                     f"{L_BACKOFF} per delayed job p50 / p90",
                     f"{fs(cx.pct(b, 50))} / {fs(cx.pct(b, 90))}",
                 ],
                 ["Rejections per delayed job (median)", fn(cx.median(n), 1) if n else DASH],
                 [
-                    "Concurrency rejections with no later job (abandoned or retried elsewhere)",
+                    "Retry-type rejections with no later job (abandoned or retried elsewhere)",
                     rej["abandoned"],
                 ],
             ],

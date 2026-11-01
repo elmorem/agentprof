@@ -42,10 +42,10 @@ Limit: 8 concurrent runs × 2 xdist workers (`~/.claude/hooks/pytest-guard.sh`, 
 | Rejections (all reasons) | 8 |
 | By reason | concurrency 7, workers 1 |
 | Sessions affected | 2 |
-| Jobs delayed by concurrency rejections | 3 |
+| Jobs delayed by concurrency / memory-pressure rejections | 3 |
 | rejection back-off per delayed job p50 / p90 | 90.0 s / 90.0 s |
 | Rejections per delayed job (median) | 2.0 |
-| Concurrency rejections with no later job (abandoned or retried elsewhere) | 1 |
+| Retry-type rejections with no later job (abandoned or retried elsewhere) | 1 |
 
 ## 4. Top consumers outside any job
 

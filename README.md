@@ -55,12 +55,20 @@ wrapped command contained `-m pytest` or `…/bin/pytest`. The patch:
 
 1. adds `agentprof run [opts] --` to the transparent command prefixes, so wrapped pytest is guarded;
 2. excludes `agentprof run` processes from the concurrency count;
-3. reports every block via `agentprof gate --reason concurrency|workers|coverage` (session id
+3. reports every block via `agentprof gate --reason concurrency|memory_pressure|workers|coverage` (session id
    and cwd are hashed). Telemetry only: it runs after the decision, ignores all errors, and is
    skipped if `agentprof` is not on PATH.
 
 Verified: identical allow/block decisions to the original hook for unwrapped commands; wrapped
 pytest is now blocked under the same rules; blocks still happen with agentprof absent.
+
+**Memory-pressure rule (applied 2026-10-31; previous version kept as
+`pytest-guard.sh.bak-2026-10-31-pre-pressure`).** The guard also refuses new pytest runs while
+macOS reports memory pressure `warning` (2) or `critical` (4), because starting more test
+processes then is what tips this machine into a freeze. It fails open if the level cannot be
+read, and `ALLOW_HEAVY_PYTEST=1` still bypasses every check. Refusals are recorded as
+`agentprof gate --reason memory_pressure` (in `gate_event`, `running` = the macOS level and
+`limit_value` = 2, the blocking threshold).
 
 Because the guard rejects instead of queueing, the cost of the limit is measured from these
 `rejected` events: each is matched to the next job the same Claude session requests (within

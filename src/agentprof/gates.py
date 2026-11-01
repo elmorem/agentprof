@@ -20,7 +20,10 @@ from agentprof.jobs import events as ev
 from agentprof.jobs.categories import sanitize_category
 from agentprof.redact import hash_value
 
-REASONS = ("concurrency", "workers", "coverage", "other")
+REASONS = ("concurrency", "memory_pressure", "workers", "coverage", "other")
+# Refusals the agent waits out and retries (they delay the job), as opposed to refusals that
+# require changing the command (-n too high, --cov).
+RETRY_REASONS = ("concurrency", "memory_pressure")
 
 
 def record(

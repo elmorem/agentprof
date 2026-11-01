@@ -13,6 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from agentprof import clock
+from agentprof.gates import RETRY_REASONS
 from agentprof.sampler.procs import is_docker_vm
 
 GAP_FACTOR = 2.0
@@ -457,7 +458,7 @@ def load_gate_events(conn: sqlite3.Connection, w: Window, lookback_s: float = 0.
 
 
 def attach_rejection_backoff(jobs: list[dict], gates: list[dict], window_s: float) -> dict:
-    """Attribute concurrency rejections to the job that later ran in the same session.
+    """Attribute retry-type (concurrency, memory_pressure) rejections to the job that later ran in the same session.
 
     A rejection belongs to the first job requested by the same Claude session in the same
     category after it (within ``window_s``) and after that session's previous job request.
@@ -476,7 +477,7 @@ def attach_rejection_backoff(jobs: list[dict], gates: list[dict], window_s: floa
         js.sort(key=lambda j: j["requested_mono_ns"])
     matched: set[int] = set()
     for g in gates:
-        if g["reason"] != "concurrency" or not g.get("claude_session_hash"):
+        if g["reason"] not in RETRY_REASONS or not g.get("claude_session_hash"):
             continue
         prev_req = None
         for j in by_key.get((g["claude_session_hash"], g["category"]), []):
@@ -502,7 +503,7 @@ def attach_rejection_backoff(jobs: list[dict], gates: list[dict], window_s: floa
     by_reason: dict[str, int] = defaultdict(int)
     for g in gates:
         by_reason[g["reason"]] += 1
-    conc = [g for g in gates if g["reason"] == "concurrency"]
+    conc = [g for g in gates if g["reason"] in RETRY_REASONS]
     return {
         "total": len(gates),
         "by_reason": dict(sorted(by_reason.items())),

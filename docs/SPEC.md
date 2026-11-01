@@ -759,5 +759,7 @@ decision table. Changes made so the pilot captures it:
 
 1. Review the first real daily report after the soak; after the next freeze, read its
    "Before each restart" section.
-2. Optional, changes behaviour: make `pytest-guard.sh` also refuse new pytest runs while the
-   macOS pressure level is warning or critical (not applied).
+2. Done (2026-10-31, approved by Mark): `pytest-guard.sh` refuses new pytest runs while the
+   macOS pressure level is warning or critical (fails open; `ALLOW_HEAVY_PYTEST=1` bypasses).
+   Recorded as `memory_pressure` rejections, which count toward rejection back-off like
+   `concurrency`. Watch in the pilot how often this fires and whether freezes stop.
