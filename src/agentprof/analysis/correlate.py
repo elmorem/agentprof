@@ -162,6 +162,11 @@ class Bucket:
     avail: list[int] = field(default_factory=list)
     compressor: list[int] = field(default_factory=list)
     swap_used: list[int] = field(default_factory=list)
+    os_level: list[int] = field(default_factory=list)
+    pytest_runs: list[int] = field(default_factory=list)
+    pytest_workers: list[int] = field(default_factory=list)
+    os_warn_s: float = 0.0  # time at macOS pressure level >= 2 (warning)
+    os_crit_s: float = 0.0  # time at level 4 (critical)
     swapin: int = 0
     swapout: int = 0
     compressions: int = 0
@@ -202,10 +207,22 @@ def host_buckets(
             b.compressor.append(r["compressor_bytes_u64"])
         if r["swap_used_u64"] is not None:
             b.swap_used.append(r["swap_used_u64"])
+        for attr, col in (
+            ("os_level", "os_pressure_level"),
+            ("pytest_runs", "pytest_runs"),
+            ("pytest_workers", "pytest_workers"),
+        ):
+            if r[col] is not None:
+                getattr(b, attr).append(r[col])
         if prev is not None and prev["boot_id"] == r["boot_id"]:
             dt = (r["mono_ns"] - prev["mono_ns"]) / 1e9
             if 0 < dt <= GAP_FACTOR * interval_s:
                 b.dt += dt
+                lvl = prev["os_pressure_level"]
+                if lvl is not None and lvl >= 2:
+                    b.os_warn_s += dt
+                if lvl is not None and lvl >= 4:
+                    b.os_crit_s += dt
                 d = _d(r, prev, "swapin_bytes_cum_u64")
                 d2 = _d(r, prev, "swapout_bytes_cum_u64")
                 if d is not None and d2 is not None:
@@ -495,3 +512,97 @@ def attach_rejection_backoff(jobs: list[dict], gates: list[dict], window_s: floa
         "abandoned": len(conc) - len(matched),
         "delayed_jobs": [j for j in jobs if j["backoff_s"] is not None],
     }
+
+
+# ---------------------------------------------------------------------------- restarts
+def restart_forensics(
+    conn: sqlite3.Connection, w: Window, minutes: int = 15, interval_s: float = 5.0
+) -> list[dict]:
+    """For every boot change in the window: the final ``minutes`` of the previous boot.
+
+    On this machine freezes end in a forced restart, so the minutes before a boot change are
+    the freeze run-up. ``silent_before_boot_s`` (next boot time - last sample) estimates how
+    long the collector itself was starved before the restart (an upper bound: it includes
+    shutdown and boot time).
+    """
+    rows = conn.execute(
+        "SELECT * FROM host_sample WHERE ts_utc >= ? AND ts_utc < ? ORDER BY ts_utc, id",
+        (clock.utc_from_epoch(clock.parse_utc(w.start_utc) - 86400), w.end_utc),
+    ).fetchall()
+    out = []
+    for i in range(1, len(rows)):
+        prev_boot, new = rows[i - 1], rows[i]
+        if new["boot_id"] == prev_boot["boot_id"] or new["ts_utc"] < w.start_utc:
+            continue
+        last_epoch = clock.parse_utc(prev_boot["ts_utc"])
+        tail = [
+            r
+            for r in rows[:i]
+            if r["boot_id"] == prev_boot["boot_id"]
+            and clock.parse_utc(r["ts_utc"]) >= last_epoch - minutes * 60
+        ]
+        per_min: dict[str, dict] = {}
+        prev = None
+        for r in tail:
+            key = r["ts_utc"][:16]
+            m = per_min.setdefault(
+                key,
+                {
+                    "minute": key,
+                    "level": [],
+                    "avail": [],
+                    "compressor": [],
+                    "swap_used": [],
+                    "swap_io": 0,
+                    "swap_io_known": False,
+                    "runs": [],
+                    "workers": [],
+                    "cpu": [],
+                },
+            )
+            for k, col in (
+                ("level", "os_pressure_level"),
+                ("avail", "mem_available_u64"),
+                ("compressor", "compressor_bytes_u64"),
+                ("swap_used", "swap_used_u64"),
+                ("runs", "pytest_runs"),
+                ("workers", "pytest_workers"),
+                ("cpu", "cpu_percent"),
+            ):
+                if r[col] is not None:
+                    m[k].append(r[col])
+            if (
+                prev is not None
+                and 0 < (r["mono_ns"] - prev["mono_ns"]) / 1e9 <= GAP_FACTOR * interval_s
+            ):
+                a, b = _d(r, prev, "swapin_bytes_cum_u64"), _d(r, prev, "swapout_bytes_cum_u64")
+                if a is not None and b is not None:
+                    m["swap_io"] += a + b
+                    m["swap_io_known"] = True
+            prev = r
+        stalls = []
+        for c in conn.execute(
+            "SELECT gaps_json FROM collection_coverage WHERE ts_utc >= ? AND ts_utc <= ? AND gaps_json IS NOT NULL",
+            (tail[0]["ts_utc"] if tail else prev_boot["ts_utc"], prev_boot["ts_utc"]),
+        ):
+            stalls += [g for g in json.loads(c["gaps_json"]) if g.get("cause") == "missed_cycles"]
+        top = [
+            dict(t)
+            for t in conn.execute(
+                "SELECT name, COUNT(*) AS n, SUM(rss_u64) AS rss, SUM(phys_footprint_u64) AS fp FROM process_sample "
+                "WHERE boot_id = ? AND ts_utc = (SELECT MAX(ts_utc) FROM process_sample WHERE boot_id = ? AND ts_utc <= ?) "
+                "GROUP BY name ORDER BY rss DESC LIMIT 8",
+                (prev_boot["boot_id"], prev_boot["boot_id"], prev_boot["ts_utc"]),
+            )
+        ]
+        out.append(
+            {
+                "last_sample_utc": prev_boot["ts_utc"],
+                "next_boot_utc": clock.utc_from_epoch(new["boot_id"]),
+                "silent_before_boot_s": max(0.0, new["boot_id"] - last_epoch),
+                "minutes": [per_min[k] for k in sorted(per_min)],
+                "stalls": stalls,
+                "top": top,
+            }
+        )
+    return out

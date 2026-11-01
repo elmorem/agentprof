@@ -737,7 +737,27 @@ real machine over time and are the user's call to start.
    experiment-plan text instead of "six".
 4. **24-hour soak started** with `agentprof start` (LaunchAgent, editable `uv tool` install).
 
-### M.5 Open items for Mark
+### M.5 Freeze symptom (answer to §L.9, 2026-10-31) and the resulting changes
 
-1. Whether exceeding the limit has produced concrete symptoms (calibrates §G.7).
-2. Review the first real daily report after the soak.
+Mark: exceeding the limit leads to the machine freezing completely — nothing opens, screenshots
+fail, a forced restart is required. This is the memory/swap-exhaustion signature in the §G.7
+decision table. Changes made so the pilot captures it:
+
+1. **Deviation from §B.1:** macOS *does* expose its memory-pressure level unprivileged
+   (`kern.memorystatus_vm_pressure_level`, read via `sysctlbyname`). Recorded per cycle as
+   `host_sample.os_pressure_level` (migration 006) and reported beside the heuristic index.
+2. `host_sample.pytest_runs` / `pytest_workers`: counted by the collector with the hook's rule,
+   independent of wrapping.
+3. **Deviation from §D.1:** `synchronous=FULL` instead of `NORMAL`. A forced restart behaves like
+   power loss; NORMAL can lose the last commits, which are the freeze run-up.
+4. Reports: hourly macOS pressure level and pytest runs/workers columns, time at
+   warning/critical, and a "Before each restart" section (final 15 minutes per boot change,
+   collector stalls, largest process groups, collector silence before boot).
+5. `doctor` lists Jetsam / hang / panic diagnostic reports (reason counts and largest process).
+
+### M.6 Open items for Mark
+
+1. Review the first real daily report after the soak; after the next freeze, read its
+   "Before each restart" section.
+2. Optional, changes behaviour: make `pytest-guard.sh` also refuse new pytest runs while the
+   macOS pressure level is warning or critical (not applied).

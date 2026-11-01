@@ -183,8 +183,8 @@ class Collector:
                     g,
                 )
             host_row = self.host.sample(pair.ts_utc, pair.mono_ns, host_id)
-            store.insert_host_sample(host_row)
             boot_id = host_row["boot_id"]
+            proc_rows: list[dict] = []
 
             if pair.mono_ns >= self.next_proc_mono:
                 self.next_proc_mono = pair.mono_ns + int(self.cfg.collect.proc_interval_s * 1e9)
@@ -193,7 +193,9 @@ class Collector:
                     t_proc = clock.mono_now()
                     rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
                     cov["proc_ms"] = int((clock.mono_now() - t_proc) / 1e6)
-                    store.insert_process_samples(rows)
+                    proc_rows = rows
+                    host_row["pytest_runs"] = pst.pytest_runs
+                    host_row["pytest_workers"] = pst.pytest_workers
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -205,6 +207,9 @@ class Collector:
                     store.log(
                         "error", "procs", "process sampling failed", {"error": repr(exc)[:200]}
                     )
+
+            store.insert_host_sample(host_row)
+            store.insert_process_samples(proc_rows)
 
             if not self.cfg.collect.docker_enabled:
                 cov["docker_skipped"] = "disabled"

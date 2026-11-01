@@ -21,6 +21,7 @@ from collections.abc import Callable
 import psutil
 
 from agentprof.analysis import pressure
+from agentprof.sampler import sysctl
 
 _VMSTAT_HEADER_RE = re.compile(r"page size of (\d+) bytes")
 _VMSTAT_LINE_RE = re.compile(r'^"?([^":]+)"?:\s+(\d+)\.?\s*$')
@@ -158,6 +159,7 @@ class HostSampler:
         except Exception:
             self._fail("disk_io_counters")
         row.setdefault("disk_busy_available", 0)
+        row["os_pressure_level"] = sysctl.pressure_level() if sys.platform == "darwin" else None
 
         interval = None
         if self._prev_mono is not None:

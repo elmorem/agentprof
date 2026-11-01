@@ -526,6 +526,53 @@ def docker() -> dict:
     return out
 
 
+def memory_events(limit: int = 30, dirs: list[Path] | None = None) -> list[dict]:
+    """macOS diagnostic reports that indicate memory emergencies or hangs (newest first).
+
+    Jetsam reports are summarised as reason counts plus the largest process name; no other
+    report content is read."""
+    out = []
+    dirs = dirs or [
+        Path("/Library/Logs/DiagnosticReports"),
+        Path.home() / "Library" / "Logs" / "DiagnosticReports",
+    ]
+    pat = re.compile(
+        r"(JetsamEvent|\.hang$|\.panic$|ResetCounter|WindowServer.*\.(?:ips|spin)|stacks-)",
+        re.IGNORECASE,
+    )
+    files = []
+    for d in dirs:
+        try:
+            files += [f for f in d.iterdir() if pat.search(f.name)]
+        except OSError:
+            continue
+    for f in sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)[:limit]:
+        e = {
+            "file": f.name,
+            "time": time.strftime("%Y-%m-%d %H:%M", time.localtime(f.stat().st_mtime)),
+        }
+        if f.name.startswith("JetsamEvent"):
+            try:
+                body = json.loads(f.read_text().split("\n", 1)[1])
+                reasons: dict[str, int] = {}
+                for proc in body.get("processes", []):
+                    if proc.get("reason"):
+                        reasons[proc["reason"]] = reasons.get(proc["reason"], 0) + 1
+                ms = body.get("memoryStatus", {})
+                free = (ms.get("memoryPages") or {}).get("free")
+                e.update(
+                    largest_process=body.get("largestProcess"),
+                    kill_reasons=reasons,
+                    free_mb=round(free * ms.get("pageSize", 16384) / 2**20)
+                    if free is not None
+                    else None,
+                )
+            except (OSError, ValueError, IndexError):
+                e["unreadable"] = True
+        out.append(e)
+    return out
+
+
 def environment() -> dict:
     names = sorted(n for n in os.environ if ENV_NAME_RE.search(n))
     return {
@@ -609,6 +656,7 @@ def inventory(cfg: Config) -> dict:
         "limiter": limiter(repos),
         "projects": projects(repos),
         "docker": docker(),
+        "memory_events": memory_events(),
         "environment": environment(),
     }
     report["open_questions"] = open_questions(report)
@@ -715,6 +763,17 @@ def render_text(r: dict) -> str:
                     f"{k}={v}" for k, v in dk["desktop_settings"].items() if not k.startswith("_")
                 )
             )
+    lines += ["", "Memory emergencies / hangs (macOS diagnostic reports, newest first)"]
+    for e in r.get("memory_events") or []:
+        extra = ""
+        if "kill_reasons" in e:
+            extra = (
+                f" · killed: {', '.join(f'{k} {v}' for k, v in e['kill_reasons'].items()) or 'none'}"
+                f" · free {e.get('free_mb')} MB · largest {e.get('largest_process')}"
+            )
+        lines.append(f"  {e['time']}  {e['file']}{extra}")
+    if not r.get("memory_events"):
+        lines.append("  none found")
     lines += [
         "",
         "Environment (names only, never values)",

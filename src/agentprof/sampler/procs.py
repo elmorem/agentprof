@@ -48,6 +48,11 @@ DOCKER_VM_RE = re.compile(
 )
 
 PID_REUSE_TOLERANCE_S = 1.0
+
+# Same rule as ~/.claude/hooks/pytest-guard.sh: a Python process whose argv runs pytest
+# (`.../bin/pytest` or `-m pytest`); the agentprof wrapper is excluded.
+PYTEST_ARGV_RE = re.compile(r"(bin/pytest|-m pytest)( |$)")
+PYTHON_NAME_RE = re.compile(r"^[Pp]ython[0-9.]*$")
 MAX_WALK_DEPTH = 32
 
 
@@ -73,6 +78,8 @@ class ProcCycleStats:
     uss_success: int = 0
     access_denied: int = 0
     vanished: int = 0
+    pytest_runs: int = 0
+    pytest_workers: int = 0
 
 
 class _Info(dict):
@@ -218,6 +225,7 @@ class ProcessSampler:
         self._exe_hash: dict[tuple[int, int], str | None] = {}
         self._uss_denied: set[tuple[int, int]] = set()
         self._prev_stored: set[tuple[int, int]] = set()
+        self._argv: dict[tuple[int, int], str | None] = {}
         self.home = os.path.expanduser("~")
         self.fast = (
             FastMacWalker.create(psutil_mod, self.uid)
@@ -249,6 +257,8 @@ class ProcessSampler:
         leaders = {j.pgid: j for j in jobs}  # the job's child is its group leader
 
         seen: list[tuple] = []  # (info, ident, pgid)
+        pytest_pids: set[int] = set()
+        python_children: list[int] = []  # ppids of non-pytest python processes
         parent: dict[int, int] = {}
         ctime_of: dict[int, float] = {}
         for pid, info in self._entries():
@@ -272,6 +282,15 @@ class ProcessSampler:
                 pgid = -1
             ident = (pid, int(ct * 1e9))
             seen.append((info, ident, pgid))
+            if PYTHON_NAME_RE.match(info.get("name") or ""):
+                argv = self._python_argv(pid, ident)
+                if argv and PYTEST_ARGV_RE.search(argv) and "agentprof run" not in argv:
+                    pytest_pids.add(pid)
+                else:
+                    python_children.append(info.get("ppid") or 0)
+
+        stats.pytest_runs = len(pytest_pids)
+        stats.pytest_workers = sum(1 for ppid in python_children if ppid in pytest_pids)
 
         rows: list[dict] = []
         live: set[tuple[int, int]] = set()
@@ -353,7 +372,26 @@ class ProcessSampler:
             del self._exe_hash[ident]
         self._uss_denied &= live
         self._prev_stored &= live
+        for ident in [k for k in self._argv if k not in live]:
+            del self._argv[ident]
         return rows, stats
+
+    def _python_argv(self, pid: int, ident: tuple[int, int]) -> str | None:
+        """Joined argv of a Python process, cached per identity. Used only for the pytest
+        pattern test; never stored."""
+        if ident in self._argv:
+            return self._argv[ident]
+        argv = None
+        try:
+            if self.fast is not None:
+                parts = self.fast.cext.proc_cmdline(pid)
+            else:
+                parts = self.ps.Process(pid).cmdline()
+            argv = " ".join(parts) if parts else None
+        except Exception:
+            argv = None
+        self._argv[ident] = argv
+        return argv
 
     def _proc(self, pid: int, ident: tuple[int, int]):
         """psutil.Process for detail calls; None if the pid was reused or vanished."""

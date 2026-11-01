@@ -34,6 +34,17 @@ L_SAMPLE_BOUNDARY = (
 )
 L_QUEUE_OVERLAP = "NOT user wall-clock saved"
 L_BACKOFF = "rejection back-off"
+L_OS_PRESSURE = "macOS pressure level"
+LEVEL_NAMES = {1: "normal", 2: "warning", 4: "critical"}
+
+
+def lvl(values: list[int]) -> str:
+    if not values:
+        return "—"
+    v = max(values)
+    return LEVEL_NAMES.get(v, str(v))
+
+
 L_HEURISTIC_VM = "Docker VM (heuristic)"
 
 LINT_RULES: dict[str, tuple[str, ...]] = {
@@ -48,6 +59,7 @@ LINT_RULES: dict[str, tuple[str, ...]] = {
     "processes": (L_SAMPLE_BOUNDARY,),
     "queue": (L_QUEUE_OVERLAP,),
     "rejections": (L_BACKOFF, L_OBSERVATIONAL),
+    "restarts": (L_OBSERVATIONAL, "upper bound"),
     "metric_matrix": (L_UNSUPPORTED,),
 }
 
@@ -224,7 +236,8 @@ def build(
         "## 2. Pressure timeline (hourly buckets, UTC)",
         "",
         f"`{L_PRESSURE}` is a heuristic built from {L_AVAILABLE}, compressor occupancy, "
-        f"compression rate and {L_SWAP_ACT}; macOS exposes no unprivileged pressure API. "
+        f"compression rate and {L_SWAP_ACT}. The {L_OS_PRESSURE} (normal / warning / critical, from "
+        "`kern.memorystatus_vm_pressure_level`) is the operating system's own judgement and is shown beside it. "
         f"{L_SWAP_ACT.capitalize()} (swap-in/out deltas) is what indicates current memory pain; "
         f"{L_SWAP_OCC} only shows what was swapped at some point since boot. "
         f"Relationships between jobs and pressure are {L_OBSERVATIONAL}, not causal. "
@@ -254,6 +267,8 @@ def build(
                     ),
                     ", ".join(f"{c}×{n}" for c, n in sorted(cats.items())) or DASH,
                     rej_per_hour.get(b.start_utc, 0),
+                    lvl(b.os_level),
+                    f"{max(b.pytest_runs) if b.pytest_runs else DASH} / {max(b.pytest_workers) if b.pytest_workers else DASH}",
                 ]
             )
         md.append(
@@ -269,10 +284,20 @@ def build(
                     "disk R/W MB/s",
                     "jobs active",
                     "limiter rejections",
+                    f"max {L_OS_PRESSURE}",
+                    "max pytest runs / workers",
                 ],
                 rows,
             )
         )
+        warn_s = sum(b.os_warn_s for b in buckets)
+        crit_s = sum(b.os_crit_s for b in buckets)
+        if any(b.os_level for b in buckets):
+            md += [
+                "",
+                f"Time at {L_OS_PRESSURE} warning or worse: **{fs(warn_s)}**; critical: **{fs(crit_s)}** "
+                f"(of {fs(cov['covered_s'])} sampled).",
+            ]
     else:
         md.append("_No host samples in this window._")
     md.append("")
@@ -393,6 +418,12 @@ def build(
     md += items or ["_None._"]
     md.append("")
 
+    # 6b. Before each restart ---------------------------------------------------------
+    restarts = cx.restart_forensics(conn, w, interval_s=interval)
+    if restarts:
+        present.add("restarts")
+        md += _restarts_section(restarts)
+
     # Metric availability --------------------------------------------------------------
     md += [
         "## Metric availability on this host",
@@ -406,7 +437,10 @@ def build(
                     f"{L_UNSUPPORTED} on macOS — host read/write time deltas only (estimate)",
                 ],
                 ["CPU pressure stall (PSI)", f"{L_UNSUPPORTED} on macOS (Linux-only)"],
-                ["Memory pressure level", f"no unprivileged API — `{L_PRESSURE}` instead"],
+                [
+                    "Memory pressure level",
+                    f"{L_OS_PRESSURE} recorded (`kern.memorystatus_vm_pressure_level`); `{L_PRESSURE}` adds a graded estimate",
+                ],
                 [
                     "Available memory",
                     f"{L_AVAILABLE}: macOS reports inactive + free (conservative)",
@@ -689,6 +723,16 @@ def _weekly_sections(jobs, buckets, cov, top, containers, w, cfg: Config) -> lis
                 ],
                 ["CPU: p90 of hourly avg CPU", fp(sig["cpu_p90"]), ""],
                 [
+                    f"Memory: time at {L_OS_PRESSURE} warning / critical",
+                    f"{fs(sig['os_warn_s'])} / {fs(sig['os_crit_s'])}",
+                    "the OS's own judgement",
+                ],
+                [
+                    "Concurrency: max pytest runs / xdist workers seen",
+                    f"{sig['max_pytest_runs'] if sig['max_pytest_runs'] is not None else DASH} / {sig['max_pytest_workers'] if sig['max_pytest_workers'] is not None else DASH}",
+                    "counted by the collector",
+                ],
+                [
                     f"Memory: hours with {L_SWAP_ACT} > 0",
                     fp(sig["swap_active_share"]),
                     "high → memory-limited signature",
@@ -726,6 +770,74 @@ def _weekly_sections(jobs, buckets, cov, top, containers, w, cfg: Config) -> lis
     return md
 
 
+def _restarts_section(restarts: list[dict]) -> list[str]:
+    md = [
+        "## 6b. Before each restart",
+        "",
+        "Freezes on this machine end in a forced restart, so the final minutes before each boot "
+        "change are the run-up to a possible freeze. *Collector silent before boot* is the time "
+        "between the last sample and the next boot — an upper bound on how long the machine was "
+        "too starved to sample (it also includes shutdown and boot time). All of this is "
+        f"{L_OBSERVATIONAL}: it shows what was happening, not what caused the freeze.",
+        "",
+    ]
+    for r in restarts:
+        md += [
+            f"### Restart at `{r['next_boot_utc']}` (last sample `{r['last_sample_utc']}`, "
+            f"collector silent before boot: {fs(r['silent_before_boot_s'])})",
+            "",
+        ]
+        rows = []
+        for m in r["minutes"]:
+            rows.append(
+                [
+                    m["minute"][11:16],
+                    lvl(m["level"]),
+                    fb(min(m["avail"]) if m["avail"] else None),
+                    fb(max(m["compressor"]) if m["compressor"] else None),
+                    fb(max(m["swap_used"]) if m["swap_used"] else None),
+                    fb(m["swap_io"]) if m["swap_io_known"] else DASH,
+                    f"{max(m['runs']) if m['runs'] else DASH} / {max(m['workers']) if m['workers'] else DASH}",
+                    fn(_avg(m["cpu"]), 0),
+                ]
+            )
+        md.append(
+            table(
+                [
+                    "Minute (UTC)",
+                    L_OS_PRESSURE,
+                    f"min {L_AVAILABLE}",
+                    "max compressor",
+                    f"max {L_SWAP_OCC}",
+                    f"{L_SWAP_ACT} (in+out)",
+                    "pytest runs / workers",
+                    "CPU avg %",
+                ],
+                rows,
+            )
+            if rows
+            else "_No samples in the final minutes._"
+        )
+        if r["stalls"]:
+            md += [
+                "",
+                "Collector stalls while awake (missed cycles) in this run-up: "
+                + ", ".join(f"{fs(g.get('gap_s'))} at `{g.get('to_utc')}`" for g in r["stalls"]),
+            ]
+        if r["top"]:
+            md += [
+                "",
+                f"Largest process groups at the last process sample ({L_RSS}; footprint = phys_footprint sum):",
+                "",
+                table(
+                    ["Process name", "Processes", L_RSS, "footprint sum"],
+                    [[t["name"], t["n"], fb(t["rss"]), fb(t["fp"])] for t in r["top"]],
+                ),
+            ]
+        md.append("")
+    return md
+
+
 def signatures(jobs, buckets, top) -> dict:
     hourly_cpu = [_avg(b.cpu) for b in buckets if b.cpu]
     swap_hours = [b for b in buckets if b.have_swap_delta]
@@ -746,6 +858,14 @@ def signatures(jobs, buckets, top) -> dict:
         "compressor_growth": (max(comp) - min(comp)) if comp else None,
         "disk_peak_mbs": max(disk) if disk else None,
         "median_queue": cx.median([j["queue_s"] for j in jobs if j.get("queue_s") is not None]),
+        "os_warn_s": sum(b.os_warn_s for b in buckets),
+        "os_crit_s": sum(b.os_crit_s for b in buckets),
+        "max_pytest_runs": max(
+            (max(b.pytest_runs) for b in buckets if b.pytest_runs), default=None
+        ),
+        "max_pytest_workers": max(
+            (max(b.pytest_workers) for b in buckets if b.pytest_workers), default=None
+        ),
         "idle_large": sum(
             1 for t in top if t["cpu_s"] < 1.0 and (t["peak_rss_sum"] or 0) >= 1024**3
         ),
@@ -812,7 +932,8 @@ def experiment_plan(
                 [
                     "Compressor growth, swap-in deltas > 0, CPU not saturated, E5 degrades",
                     "Memory-limited: more RAM (or fewer resident processes)",
-                    f"compressor growth {fb(sig.get('compressor_growth'))}, swap-active hours {fp(sig.get('swap_active_share'))}",
+                    f"compressor growth {fb(sig.get('compressor_growth'))}, swap-active hours {fp(sig.get('swap_active_share'))}, "
+                    f"time at critical {fs(sig.get('os_crit_s'))}",
                 ],
                 [
                     "Disk MB/s high during jobs, CPU moderate, large read+write time deltas",

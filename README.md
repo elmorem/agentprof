@@ -156,7 +156,26 @@ Tests cover the spec's acceptance and failure-injection list (§I.1–I.14); the
 sleep/wake and clock jumps, Docker outages, unsupported metrics and limiter semantics.
 Report golden files live in `tests/golden/` (`UPDATE_GOLDEN=1 pytest tests/test_report.py`).
 
-## Open questions
+## Diagnosing freezes
 
-1. **Symptoms above the limit.** Has exceeding the limit produced a concrete symptom (swap
-   thrash, Docker VM OOM, timeouts, UI freezes)? This calibrates the §G.7 decision table.
+Exceeding the pytest limit has ended in whole-machine freezes (nothing opens, screenshots
+fail, forced restart required). That pattern is memory and swap exhaustion, not swap
+corruption: every new process needs memory the system can no longer provide. To capture the
+run-up to the next one, the collector records:
+
+* macOS's own pressure level each cycle (`kern.memorystatus_vm_pressure_level`: normal /
+  warning / critical) beside the derived `pressure_index`;
+* pytest runs and xdist workers actually running (same rule as `pytest-guard.sh`, so wrapping
+  is not required);
+* every commit with `synchronous=FULL`, so a forced restart does not lose the final minutes.
+
+Reports then include **"Before each restart"**: the last 15 minutes of the previous boot
+(pressure level, available memory, compressor, swap occupancy and activity, pytest runs /
+workers, CPU), collector stalls, the largest process groups, and how long the collector was
+silent before the reboot. `agentprof doctor` also lists macOS Jetsam (memory-emergency) and
+hang reports.
+
+First look on 2026-10-31 (one Jetsam snapshot at 15:17 with 284 MB free): the largest resident
+groups were Chrome helpers (~11.5 GiB, 70 processes), `node` (~9.3 GiB, 104 processes, transient),
+Claude Code (~6.5 GiB, 13 processes) and the Docker VM (~6 GiB). pytest was not in the top 12.
+Observational only — the pilot's restart sections are the evidence to use.

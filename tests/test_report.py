@@ -30,11 +30,16 @@ def seed(store) -> None:
     start = NOW - timedelta(hours=3)
     store.begin()
     swapin = compress = dr = dw = 0
+    boot2 = int((start + timedelta(seconds=10_150)).timestamp())
     for i in range(0, 3 * 3600, 5):
         t = start + timedelta(seconds=i)
         if 3600 <= i < 3600 + 600:
             continue  # a 10-minute sleep gap
-        hot = 7200 <= i < 9000
+        if 9600 <= i < 10_200:
+            continue  # frozen: no samples, then a forced restart (boot 2)
+        hot = 7200 <= i < 9600
+        crit = 9300 <= i < 9600
+        edge = 9000 <= i < 9600
         swapin += (4 * 2**20) if hot else 0
         compress += 2000 if hot else 10
         dr += 5_000_000
@@ -44,7 +49,10 @@ def seed(store) -> None:
                 "ts_utc": ts(t),
                 "mono_ns": i * S,
                 "seq": i,
-                "boot_id": 1,
+                "boot_id": 1 if i < 9600 else boot2,
+                "os_pressure_level": 4 if crit else (2 if hot else 1),
+                "pytest_runs": 8 if edge else 2,
+                "pytest_workers": 16 if edge else 2,
                 "cpu_percent": 92.0 if hot else 35.0,
                 "cpu_percent_max_core": 100.0,
                 "mem_total_u64": 64 * 2**30,
@@ -232,6 +240,15 @@ def seed(store) -> None:
                 reason,
             ),
         )
+    stall_from, stall_to = ts(start + timedelta(seconds=9525)), ts(start + timedelta(seconds=9550))
+    store.insert_coverage(
+        {
+            "ts_utc": stall_to,
+            "mono_ns": 9550 * S,
+            "gaps_json": '[{"kind": "gap", "cause": "missed_cycles", "gap_s": 25.0, "asleep_s": 0.0, '
+            f'"from_utc": "{stall_from}", "to_utc": "{stall_to}"}}]',
+        }
+    )
     store.log("warn", "docker", "docker ok -> unavailable", {"reason": "x"})
     store.commit()
 
@@ -282,6 +299,17 @@ def test_rejection_backoff_attribution(seeded):
     assert "| Rejections per delayed job (median) | 2.0 |" in sec
     assert "abandoned or retried elsewhere) | 1 |" in sec
     assert "8 concurrent runs × 2 xdist workers" in sec
+
+
+def test_restart_forensics(seeded):
+    md = report.build(seeded.conn, config.load(), kind="daily", now=NOW).markdown
+    sec = md.split("## 6b. Before each restart", 1)[1].split("## Metric availability", 1)[0]
+    assert "collector silent before boot: 9.2 min" in sec  # last sample 9595 s, boot at 10150 s
+    assert "| 11:39 | critical |" in sec, "final minute before the freeze at critical"
+    assert "| 8 / 16 |" in sec, "pytest runs / workers at the edge"
+    assert "Collector stalls while awake" in sec and "25.0 s" in sec
+    assert "com.apple.Virtualization.VirtualMachine" in sec
+    assert "macOS pressure level warning or worse" in md
 
 
 def test_lint_detects_missing_labels_and_causal_language():

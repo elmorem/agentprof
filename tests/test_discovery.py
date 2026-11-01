@@ -101,3 +101,28 @@ def test_inventory_smoke_with_stubbed_commands(tmp_path, monkeypatch):
     text = discovery.render_text(rep)
     assert "Open questions for Mark" in text
     assert os.path.expanduser("~") not in json.dumps(rep["projects"]), "home paths shown as ~"
+
+
+def test_memory_events_summarises_jetsam_only(tmp_path):
+    body = {
+        "largestProcess": "com.apple.Virtualization.Virtual",
+        "memoryStatus": {"pageSize": 16384, "memoryPages": {"free": 18158}},
+        "processes": [
+            {"name": "a", "reason": "vm-pageshortage", "secret": "do-not-print"},
+            {"name": "b", "reason": "vm-pageshortage"},
+            {"name": "c"},
+        ],
+    }
+    (tmp_path / "JetsamEvent-2026-10-31-151738.ips").write_text(
+        '{"timestamp":"x"}\n' + json.dumps(body)
+    )
+    (tmp_path / "WindowServer-2026-10-30.hang").write_text("binary-ish")
+    (tmp_path / "Safari-2026.ips").write_text("unrelated")
+    ev = discovery.memory_events(dirs=[tmp_path])
+    assert {e["file"] for e in ev} == {
+        "JetsamEvent-2026-10-31-151738.ips",
+        "WindowServer-2026-10-30.hang",
+    }
+    j = next(e for e in ev if e["file"].startswith("Jetsam"))
+    assert j["kill_reasons"] == {"vm-pageshortage": 2} and j["free_mb"] == 284
+    assert "do-not-print" not in json.dumps(ev)

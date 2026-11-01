@@ -59,6 +59,9 @@ HOST_SAMPLE_COLUMNS = (
     "disk_busy_available",
     "pressure_index",
     "pressure_source",
+    "os_pressure_level",
+    "pytest_runs",
+    "pytest_workers",
 )
 
 PROCESS_SAMPLE_COLUMNS = (
@@ -188,7 +191,9 @@ class Store:
         conn = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        # FULL, not the spec's NORMAL: freezes on this machine end in a forced restart, which
+        # behaves like power loss; NORMAL may drop the last commits - the most valuable ones.
+        conn.execute("PRAGMA synchronous=FULL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=OFF")
         try:
