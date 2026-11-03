@@ -70,6 +70,27 @@ read, and `ALLOW_HEAVY_PYTEST=1` still bypasses every check. Refusals are record
 `agentprof gate --reason memory_pressure` (in `gate_event`, `running` = the macOS level and
 `limit_value` = 2, the blocking threshold).
 
+**Runaway watchdog (applied 2026-11-03; previous guard kept as
+`pytest-guard.sh.bak-2026-11-03-pre-watchdog`, settings as `settings.json.bak-2026-11-03-pre-watchdog`).**
+The guard can only judge a run when it starts; the pilot showed runs that start fine and then
+leak (a `pytest tests/unit` grew to ~32 GB over 80 minutes). When the guard allows a pytest
+command it now also starts `~/.claude/hooks/pytest-watchdog.py` for that Claude Code session
+(source and tests: [`contrib/pytest-watchdog/`](contrib/pytest-watchdog/)). The watchdog:
+
+* follows only that session's pytest runs (Python processes under the session's `claude`
+  process) and sums each run's whole process tree by `phys_footprint` every 2 s;
+* warns at 8 GB and **stops the run at 12 GB** (SIGTERM, then SIGKILL after 5 s) - only that
+  run's processes, never the shell or anything else (`PYTEST_WATCHDOG_MAX_GB` /
+  `PYTEST_WATCHDOG_WARN_GB` override; `ALLOW_HEAVY_PYTEST=1` skips the guard and the watchdog);
+* leaves a note that `pytest-watchdog-notify.sh` (a PostToolUse hook) shows the agent, so it
+  learns why its tests died and to look for the leak instead of rerunning;
+* records each stop as `agentprof gate --reason other --source pytest-watchdog`;
+* is detached from the guard's decision, ~8 MB and near-zero CPU, one per session (flock), and
+  exits 90 s after the session's last run. It does not rewrite commands, so it cannot conflict
+  with RTK's command-rewriting hook.
+
+This is the one piece of the toolkit that acts; agentprof itself still only observes.
+
 Because the guard rejects instead of queueing, the cost of the limit is measured from these
 `rejected` events: each is matched to the next job the same Claude session requests (within
 `[limiter] backoff_window_min`, default 15 min) and the gap is that job's *rejection back-off*,

@@ -797,3 +797,8 @@ so the RSS threshold hid them. Changes (migration 007):
    (`meta.incidents_backfilled`). Backfilled runaways see only processes that were stored at the
    time, so sizes are lower bounds and `is_pytest` is unknown.
 5. Report section **6c** and `agentprof incidents [--since | --days N] [--json]`.
+6. **pytest watchdog** (`contrib/pytest-watchdog/`, installed into `~/.claude/hooks/` with
+   Mark's approval): started by the guard for each allowed pytest command; stops a session's
+   run whose process tree exceeds 12 GB of footprint and tells the agent via a PostToolUse
+   note. Command rewriting (`updatedInput`) was rejected because RTK's hook already rewrites
+   pytest commands and two rewrites of one command are not guaranteed to compose.
