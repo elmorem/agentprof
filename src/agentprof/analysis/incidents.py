@@ -1,6 +1,8 @@
 """Memory-pressure incidents and their surroundings, kept durably.
 
-An *incident* is a stretch of samples at macOS pressure level >= warning; stretches less than
+An *incident* is a stretch of samples at macOS pressure level >= warning, or with host CPU
+averaging >= ``incident_cpu_percent`` over the trailing ``incident_cpu_window_s`` (macOS can
+report "normal" while a runaway daemon pins the machine); stretches less than
 ``incident_merge_gap_s`` apart (same boot) are one incident. For each incident we record how
 long and how bad it was, swap activity across it, pytest concurrency, limiter refusals, the
 largest process groups at its worst moment, and which runaway groups (see
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import deque
 from dataclasses import dataclass, field
 
 from agentprof import clock
@@ -31,7 +34,7 @@ TEST_LOAD_RUNS = 4
 
 _SAMPLE_COLS = (
     "ts_utc, boot_id, os_pressure_level, mem_available_u64, compressor_bytes_u64, "
-    "swapin_bytes_cum_u64, swapout_bytes_cum_u64, pytest_runs, pytest_workers"
+    "swapin_bytes_cum_u64, swapout_bytes_cum_u64, pytest_runs, pytest_workers, cpu_percent"
 )
 
 
@@ -44,7 +47,10 @@ class _Open:
     last_ts: str = ""
     last_epoch: float = 0.0
     last_row: sqlite3.Row | None = None
+    n_stress: int = 0
     n_warn: int = 0
+    n_hot: int = 0
+    max_cpu_avg: float | None = None
     n_crit: int = 0
     max_level: int = 0
     worst_ts: str | None = None
@@ -81,26 +87,52 @@ def detect(
     the merge gap before the newest sample considered, so the incident cannot grow).
     """
     interval = cfg.collect.host_interval_s
-    gap = cfg.runaway.incident_merge_gap_s
+    rc = cfg.runaway
+    gap = rc.incident_merge_gap_s
+    window = rc.incident_cpu_window_s
+    # Read one CPU window before `after_utc` so the rolling mean is warm at the boundary;
+    # incidents still only start after it.
+    lead = _shift(after_utc, -window) if after_utc else ""
     q = f"SELECT {_SAMPLE_COLS} FROM host_sample WHERE ts_utc > ? AND ts_utc <= ? ORDER BY ts_utc"
-    rows = conn.execute(q, (after_utc or "", until_utc or "9999")).fetchall()
+    rows = conn.execute(q, (lead, until_utc or "9999")).fetchall()
     out: list[dict] = []
     cur: _Open | None = None
     prev: sqlite3.Row | None = None
     newest_epoch = 0.0
+    cpu_q: deque[tuple[float, float]] = deque()
+    cpu_sum = 0.0
+    min_n = max(1, int(window / interval * 0.8))  # need most of the window to judge
     for r in rows:
         ep = clock.parse_utc(r["ts_utc"])
         newest_epoch = ep
         level = r["os_pressure_level"] or 0
-        if level >= WARNING:
+        if prev is not None and prev["boot_id"] != r["boot_id"]:
+            cpu_q.clear()
+            cpu_sum = 0.0
+        cpu = r["cpu_percent"]
+        if cpu is not None:
+            cpu_q.append((ep, cpu))
+            cpu_sum += cpu
+        while cpu_q and ep - cpu_q[0][0] >= window:
+            cpu_sum -= cpu_q.popleft()[1]
+        cpu_avg = cpu_sum / len(cpu_q) if len(cpu_q) >= min_n else None
+        hot = cpu_avg is not None and cpu_avg >= rc.incident_cpu_percent
+        in_range = after_utc is None or r["ts_utc"] > after_utc
+        if level >= WARNING or hot:
             if cur is not None and (cur.boot_id != r["boot_id"] or ep - cur.last_epoch > gap):
                 out.append(_finish(cur, interval))
                 cur = None
+            if cur is None and not in_range:
+                prev = r
+                continue
             if cur is None:
                 base = prev if prev is not None and prev["boot_id"] == r["boot_id"] else None
                 cur = _Open(boot_id=r["boot_id"], start_ts=r["ts_utc"], start_epoch=ep, base=base)
             cur.last_ts, cur.last_epoch, cur.last_row = r["ts_utc"], ep, r
-            cur.n_warn += 1
+            cur.n_stress += 1
+            cur.n_warn += 1 if level >= WARNING else 0
+            cur.n_hot += 1 if hot else 0
+            cur.max_cpu_avg = _max(cur.max_cpu_avg, cpu_avg)
             cur.n_crit += 1 if level >= CRITICAL else 0
             cur.max_level = max(cur.max_level, level)
             avail = r["mem_available_u64"]
@@ -127,7 +159,10 @@ def _finish(c: _Open, interval: float) -> dict:
         "boot_id": c.boot_id,
         "start_ts": c.start_ts,
         "end_ts": c.last_ts,
-        "duration_s": c.n_warn * interval,
+        "duration_s": c.n_stress * interval,
+        "warning_s": c.n_warn * interval,
+        "trigger": "+".join(t for t, n in (("pressure", c.n_warn), ("cpu", c.n_hot)) if n),
+        "max_cpu_avg": round(c.max_cpu_avg, 1) if c.max_cpu_avg is not None else None,
         "span_s": c.last_epoch - c.start_epoch,
         "max_level": c.max_level,
         "critical_s": c.n_crit * interval,
@@ -175,10 +210,15 @@ def enrich(conn: sqlite3.Connection, inc: dict) -> dict:
         ).fetchone()[0]
         if t:
             for name, fp, n in conn.execute(
-                "SELECT name, SUM(phys_footprint_u64) AS fp, COUNT(*) FROM process_sample "
-                "WHERE ts_utc = ? AND phys_footprint_u64 IS NOT NULL "
+                # System daemons (sampled every few cycles via ps) may lack a footprint; their
+                # resident size stands in. Their latest row within 30 s is used.
+                "SELECT name, SUM(COALESCE(phys_footprint_u64, rss_u64)) AS fp, COUNT(*) "
+                "FROM process_sample WHERE (ts_utc = ? OR (pgid = -1 AND ts_utc IN ("
+                "  SELECT MAX(ts_utc) FROM process_sample WHERE pgid = -1 AND ts_utc <= ? "
+                "  AND ts_utc >= ?))) "
+                "AND COALESCE(phys_footprint_u64, rss_u64) IS NOT NULL "
                 "GROUP BY name ORDER BY fp DESC LIMIT ?",
-                (t, TOP_GROUPS),
+                (t, worst, _shift(worst, -30), TOP_GROUPS),
             ):
                 top.append({"name": name, "footprint_u64": int(fp or 0), "n": int(n)})
     inc["top_groups_json"] = json.dumps(top)

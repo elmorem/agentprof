@@ -31,6 +31,10 @@ class CollectConfig:
     docker_interval_s: float = 15.0
     docker_max_backoff_s: float = 300.0
     docker_enabled: bool = True
+    # Other users' processes (root/system daemons) via setuid /bin/ps; /usr/bin/top for their
+    # footprint only when one is resident above system_escalate_gb (top costs ~1.7 s CPU).
+    system_interval_s: float = 15.0
+    system_escalate_gb: float = 1.0
     interesting: InterestingConfig = field(default_factory=InterestingConfig)
 
 
@@ -88,6 +92,10 @@ class RunawayConfig:
     leak_age_min: float = 20.0  # ... running at least this long ...
     leak_growth_gb: float = 2.0  # ... and grown this much since first tracked
     incident_merge_gap_s: float = 120.0  # warning stretches closer than this are one incident
+    # Incidents also start when host CPU averages >= incident_cpu_percent over
+    # incident_cpu_window_s (macOS can report "normal" pressure while the machine is pinned).
+    incident_cpu_percent: float = 90.0
+    incident_cpu_window_s: float = 180.0
 
 
 @dataclass
@@ -221,6 +229,8 @@ uss_every_n = 3              # USS every 3rd proc cycle (cost control)
 idle_every_n = 12            # idle-but-large processes stored every 12th proc cycle (1/min)
 docker_interval_s = 15
 docker_enabled = true
+system_interval_s = 15       # root/system processes via /bin/ps (~40 ms CPU per call)
+system_escalate_gb = 1.0     # ... and their footprint via top when one exceeds this
 
 [collect.interesting]
 # full detail only for processes above thresholds (or attributed to a job)
@@ -257,6 +267,8 @@ leak_min_gb = 4.0            # "leak": at least this big,
 leak_age_min = 20            #   running at least this long,
 leak_growth_gb = 2.0         #   and grown this much since first tracked
 incident_merge_gap_s = 120   # pressure stretches closer than this form one incident
+incident_cpu_percent = 90    # an incident also starts when CPU averages this much ...
+incident_cpu_window_s = 180  #   ... over this many seconds
 
 [outcome]
 infra_exit_codes = [126, 127]

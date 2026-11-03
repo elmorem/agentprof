@@ -802,3 +802,21 @@ so the RSS threshold hid them. Changes (migration 007):
    run whose process tree exceeds 12 GB of footprint and tells the agent via a PostToolUse
    note. Command rewriting (`updatedInput`) was rejected because RTK's hook already rewrites
    pytest commands and two rewrites of one command are not guaranteed to compose.
+
+### M.8 System daemons and CPU-saturation incidents (2026-11-03)
+
+Mark reported `fseventsd` (root) reaching ~19 GB and disrupting the machine; agentprof showed
+nothing. Two blind spots, both fixed (migration 008):
+
+1. **Other users' processes were never measured.** macOS denies `proc_pid_rusage` for them, so
+   only the collector user's processes had detail. `sampler/sysprocs.py` now runs setuid
+   `/bin/ps` every `system_interval_s` (15 s, ~40 ms CPU) for every process's resident size, and
+   setuid `/usr/bin/top` (~1.7 s CPU) in the background for their `phys_footprint` only when
+   one exceeds `system_escalate_gb` (1 GB), at most every 2 minutes. Rows are stored with
+   `pgid = -1` and fed to runaway detection, so a ballooning daemon is flagged by name.
+2. **Incidents required macOS pressure ≥ warning.** During the episode macOS reported "normal"
+   while host CPU averaged 96 % for minutes. Incidents now also start when CPU averages
+   ≥ `incident_cpu_percent` (90) over `incident_cpu_window_s` (180 s) and record `trigger`
+   (pressure | cpu | pressure+cpu), `warning_s` and `max_cpu_avg`. Over the 52-hour pilot this
+   adds 9 incidents (26 total) and records the 07:24 UTC episode (4.3 min at 96 %). Stored
+   incidents are rebuilt once from samples on upgrade.

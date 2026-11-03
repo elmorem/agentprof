@@ -194,6 +194,9 @@ INCIDENT_COLUMNS = (
     "top_groups_json",
     "runaway_ids_json",
     "pattern",
+    "trigger",
+    "warning_s",
+    "max_cpu_avg",
 )
 
 

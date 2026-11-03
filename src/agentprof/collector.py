@@ -28,6 +28,7 @@ from agentprof.sampler.host import HostSampler
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
 from agentprof.sampler.runaway import RunawayTracker, psutil_label
 from agentprof.sampler.selfmon import SelfMonitor
+from agentprof.sampler.sysprocs import SystemProcessSampler
 from agentprof.store import Store, open_or_recover
 
 CRASH_WINDOW_S = 600
@@ -92,6 +93,11 @@ class Collector:
         )
         self.selfmon = SelfMonitor()
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
+        self.sysprocs = SystemProcessSampler(
+            interval_s=c.system_interval_s,
+            min_store_mb=c.interesting.min_rss_mb,
+            escalate_gb=c.system_escalate_gb,
+        )
         self.drift = clock.DriftDetector(interval_s=min(c.host_interval_s, c.proc_interval_s))
         self.next_proc_mono = 0
         self.last_prune_mono = 0
@@ -206,7 +212,8 @@ class Collector:
                     proc_rows = rows
                     host_row["pytest_runs"] = pst.pytest_runs
                     host_row["pytest_workers"] = pst.pytest_workers
-                    self._observe_runaways(pair.ts_utc, boot_id, pst)
+                    sys_recs = self._sample_system(pair, host_id, boot_id, proc_rows)
+                    self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -270,12 +277,30 @@ class Collector:
         self._maybe_prune(pair.mono_ns)
         self._write_status(cov)
 
-    def _observe_runaways(self, ts_utc: str, boot_id: int, pst) -> None:
+    def _sample_system(self, pair, host_id: str, boot_id: int, proc_rows: list[dict]) -> list:
+        """Other users' processes (root daemons) when due; rows are appended to proc_rows."""
+        if not self.sysprocs.due(pair.mono_ns):
+            return []
+        try:
+            rows, recs = self.sysprocs.sample(
+                pair.ts_utc, pair.mono_ns, clock.parse_utc(pair.ts_utc), host_id, boot_id
+            )
+        except Exception as exc:
+            self.selfmon.fail("sysprocs")
+            assert self.store is not None
+            self.store.log(
+                "error", "sysprocs", "system process sampling failed", {"error": repr(exc)[:200]}
+            )
+            return []
+        proc_rows.extend(rows)
+        return recs
+
+    def _observe_runaways(self, ts_utc: str, boot_id: int, pst, sys_recs=()) -> None:
         """Runs inside the cycle transaction; a failure never costs the sample."""
         assert self.store is not None
         try:
             rows, new = self.runaway.observe(
-                ts_utc, clock.parse_utc(ts_utc), boot_id, pst.procs, pst.pytest_pids
+                ts_utc, clock.parse_utc(ts_utc), boot_id, [*pst.procs, *sys_recs], pst.pytest_pids
             )
             self.store.upsert_runaways(rows)
             for r in new:

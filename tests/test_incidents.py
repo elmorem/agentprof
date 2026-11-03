@@ -16,7 +16,7 @@ def ts(epoch: float) -> str:
     return clock.format_utc(int(epoch * NS))
 
 
-def add_samples(store, levels: list[int], *, start=T0, boot=1, runs=2, swap0=0):
+def add_samples(store, levels: list[int], *, start=T0, boot=1, runs=2, swap0=0, cpu=None):
     """One host sample every 5 s with the given pressure levels; swap-out grows 1 MiB while
     at warning or worse. Returns the epoch after the last sample."""
     swap = swap0
@@ -33,6 +33,7 @@ def add_samples(store, levels: list[int], *, start=T0, boot=1, runs=2, swap0=0):
                 "os_pressure_level": level,
                 "pytest_runs": runs,
                 "pytest_workers": runs * 2,
+                "cpu_percent": cpu[i] if cpu is not None else 30.0,
                 "mem_available_u64": (12 if level >= 2 else 22) * GIB - i,
                 "compressor_bytes_u64": (30 if level >= 2 else 12) * GIB,
                 "swapin_bytes_cum_u64": 0,
@@ -251,3 +252,35 @@ def test_report_and_cli_show_runaways(store, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["incidents"][0]["pattern"] == "runaway-leak"
     assert out["runaways"][0]["label"] == "duxre/dash-agents-8"
+
+
+def test_sustained_cpu_saturation_is_an_incident_even_at_normal_pressure(store):
+    """fseventsd (root) at ~19 GB pinned the CPU for 8 minutes while macOS said 'normal'."""
+    cfg = config.load()
+    n = 12 * 20  # 20 minutes of samples
+    cpu = [30.0] * n
+    for i in range(36, 36 + 96):  # 8 minutes at 95 %
+        cpu[i] = 95.0
+    for i in range(180, 186):  # a 30-second burst: not sustained, must not count
+        cpu[i] = 100.0
+    add_samples(store, [1] * n, cpu=cpu)
+    found = incidents.detect(store.conn, cfg)
+    assert len(found) == 1
+    inc = found[0]
+    assert inc["trigger"] == "cpu" and inc["max_level"] == 1 and inc["warning_s"] == 0
+    assert inc["max_cpu_avg"] == 95.0
+    # The rolling 3-minute mean crosses 90 % after ~2.8 min of saturation and stays above it
+    # until ~0.3 min after it ends.
+    assert 5 * 60 <= inc["duration_s"] <= 6.5 * 60
+
+    both = incidents.detect(store.conn, cfg, after_utc=ts(T0 + 5 * 150))
+    assert both == [], "a short burst after the window never starts an incident"
+
+
+def test_cpu_window_is_warm_at_the_materialize_boundary(store):
+    cfg = config.load()
+    cpu = [95.0] * 100
+    add_samples(store, [1] * 100, cpu=cpu)
+    # Starting detection mid-stretch still sees a full window of history before after_utc.
+    found = incidents.detect(store.conn, cfg, after_utc=ts(T0 + 5 * 60))
+    assert len(found) == 1 and found[0]["start_ts"] == ts(T0 + 5 * 61)

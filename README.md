@@ -208,7 +208,10 @@ run-up to the next one, the collector records:
   RSS misses), grouped into process trees (a pytest run and its xdist workers are one group);
   groups that **spike** (≥ 16 GB, reached fast) or **leak** (tracked 20+ min, ≥ 4 GB and still
   growing) are recorded as *runaways* with their project folder;
-* every stretch at macOS pressure warning or worse as a permanent **incident** (kept beyond the
+* root and system daemons too (e.g. `fseventsd`, `mds_stores`): resident size via `ps` every
+  15 s, and their real footprint via `top` when one passes 1 GB - previously invisible;
+* every stretch at macOS pressure warning or worse, or with CPU averaging ≥ 90 % over 3
+  minutes (macOS can say "normal" while the machine is pinned), as a permanent **incident** (kept beyond the
   14-day sample retention) with swap, pytest load, refusals, the largest groups and any runaway
   present.
 

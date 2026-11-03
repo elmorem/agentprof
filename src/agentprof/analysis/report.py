@@ -494,8 +494,10 @@ def _incidents_section(incs: list[dict], runaways: list[dict], cfg: Config) -> l
     md = [
         "## 6c. Pressure incidents and runaway processes",
         "",
-        f"An incident is a stretch at {L_OS_PRESSURE} warning or critical (stretches less than "
-        f"{rc.incident_merge_gap_s:g} s apart are joined). A runaway is a process group — a root "
+        f"An incident is a stretch at {L_OS_PRESSURE} warning or critical, or with host CPU "
+        f"averaging ≥ {rc.incident_cpu_percent:g}% over {rc.incident_cpu_window_s:g} s (macOS can "
+        "report normal pressure while a runaway daemon pins the machine); stretches less than "
+        f"{rc.incident_merge_gap_s:g} s apart are joined. A runaway is a process group — a root "
         "process and its same-family descendants, e.g. a pytest run and its xdist workers — whose "
         f"combined footprint reached {rc.spike_gb:g} GiB — a *spike* if it got there fast (from "
         f"half that size within {rc.spike_window_min:g} min, or {rc.spike_rate_gb_per_min:g} GiB/min "
@@ -512,8 +514,15 @@ def _incidents_section(incs: list[dict], runaways: list[dict], cfg: Config) -> l
             rows.append(
                 [
                     f"`{i['start_ts'][:19]}`" + ("" if i.get("closed", True) else " (ongoing)"),
+                    i.get("trigger") or "pressure",
                     fs(i.get("duration_s")),
+                    fs(
+                        i.get("warning_s")
+                        if i.get("warning_s") is not None
+                        else i.get("duration_s")
+                    ),
                     LEVEL_NAMES.get(i.get("max_level"), str(i.get("max_level"))),
+                    fp(i.get("max_cpu_avg"), 0),
                     fb(i.get("min_available_u64")),
                     fb(i.get("max_compressor_u64")),
                     fb(i.get("swapout_bytes_u64")),
@@ -524,15 +533,23 @@ def _incidents_section(incs: list[dict], runaways: list[dict], cfg: Config) -> l
                 ]
             )
         total = sum(i.get("duration_s") or 0 for i in incs)
+        warn = sum(
+            (i.get("warning_s") if i.get("warning_s") is not None else i.get("duration_s")) or 0
+            for i in incs
+        )
         crit = sum(i.get("critical_s") or 0 for i in incs)
         md += [
-            f"{len(incs)} incident(s), {fs(total)} at warning or worse, {fs(crit)} critical.",
+            f"{len(incs)} incident(s), {fs(total)} in total; {fs(warn)} at warning or worse, "
+            f"{fs(crit)} critical.",
             "",
             table(
                 [
                     "Start (UTC)",
-                    "Time at ≥ warning",
+                    "Trigger",
+                    "Duration",
+                    "at ≥ warning",
                     "Peak level",
+                    f"max CPU ({rc.incident_cpu_window_s:g} s avg)",
                     f"min {L_AVAILABLE}",
                     "max compressor",
                     f"{L_SWAP_ACT} out",
