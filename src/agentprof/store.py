@@ -129,6 +129,74 @@ def _insert_sql(table: str, columns: tuple[str, ...]) -> str:
     return f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})"
 
 
+RUNAWAY_COLUMNS = (
+    "host_id",
+    "boot_id",
+    "root_pid",
+    "root_ctime_ns",
+    "name",
+    "kind",
+    "is_pytest",
+    "label",
+    "cwd_hash",
+    "first_seen_ts",
+    "flagged_ts",
+    "peak_ts",
+    "last_seen_ts",
+    "start_footprint_u64",
+    "peak_footprint_u64",
+    "last_footprint_u64",
+    "max_procs",
+    "max_threads",
+    "source",
+)
+
+_RUNAWAY_UPSERT = (
+    _insert_sql("runaway", RUNAWAY_COLUMNS)
+    + """ ON CONFLICT(host_id, root_pid, root_ctime_ns) DO UPDATE SET
+  start_footprint_u64 = CASE WHEN excluded.first_seen_ts < runaway.first_seen_ts
+                             THEN excluded.start_footprint_u64 ELSE runaway.start_footprint_u64 END,
+  first_seen_ts = MIN(runaway.first_seen_ts, excluded.first_seen_ts),
+  flagged_ts = MIN(runaway.flagged_ts, excluded.flagged_ts),
+  peak_ts = CASE WHEN excluded.peak_footprint_u64 > runaway.peak_footprint_u64
+                 THEN excluded.peak_ts ELSE runaway.peak_ts END,
+  peak_footprint_u64 = MAX(runaway.peak_footprint_u64, excluded.peak_footprint_u64),
+  last_seen_ts = MAX(runaway.last_seen_ts, excluded.last_seen_ts),
+  last_footprint_u64 = CASE WHEN excluded.last_seen_ts >= runaway.last_seen_ts
+                            THEN excluded.last_footprint_u64 ELSE runaway.last_footprint_u64 END,
+  max_procs = MAX(runaway.max_procs, excluded.max_procs),
+  max_threads = MAX(runaway.max_threads, excluded.max_threads),
+  is_pytest = COALESCE(MAX(runaway.is_pytest, excluded.is_pytest), runaway.is_pytest,
+                       excluded.is_pytest),
+  label = COALESCE(runaway.label, excluded.label),
+  cwd_hash = COALESCE(runaway.cwd_hash, excluded.cwd_hash),
+  kind = CASE WHEN excluded.kind = 'spike' THEN 'spike' ELSE runaway.kind END"""
+)
+
+INCIDENT_COLUMNS = (
+    "host_id",
+    "boot_id",
+    "start_ts",
+    "end_ts",
+    "duration_s",
+    "span_s",
+    "max_level",
+    "critical_s",
+    "worst_ts",
+    "min_available_u64",
+    "max_compressor_u64",
+    "swapin_bytes_u64",
+    "swapout_bytes_u64",
+    "max_pytest_runs",
+    "max_pytest_workers",
+    "refusals_memory_pressure",
+    "refusals_total",
+    "top_groups_json",
+    "runaway_ids_json",
+    "pattern",
+)
+
+
 def migrations() -> list[tuple[int, str, str]]:
     """Return ``[(version, name, sql), ...]`` sorted by version."""
     out = []
@@ -279,6 +347,37 @@ class Store:
             _insert_sql("collection_coverage", COVERAGE_COLUMNS),
             tuple(row.get(c) for c in COVERAGE_COLUMNS),
         )
+
+    def upsert_runaways(self, rows: Iterable[dict]) -> int:
+        """Insert or merge runaway rows by root identity.
+
+        Merging keeps the earliest first-seen/flagged time and start size and the highest
+        peak, so a collector restart mid-runaway (which starts a fresh tracker) extends the
+        existing record instead of replacing it.
+        """
+        data = [
+            tuple(
+                (r.get(c) if c != "host_id" else (r.get(c) or self.host_id))
+                for c in RUNAWAY_COLUMNS
+            )
+            for r in rows
+        ]
+        if data:
+            self.conn.executemany(_RUNAWAY_UPSERT, data)
+        return len(data)
+
+    def upsert_incident(self, row: dict) -> None:
+        row = {**row, "host_id": row.get("host_id") or self.host_id}
+        cols = INCIDENT_COLUMNS
+        updates = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("host_id", "start_ts"))
+        self.conn.execute(
+            f"{_insert_sql('pressure_incident', cols)} "
+            f"ON CONFLICT(host_id, start_ts) DO UPDATE SET {updates}",
+            tuple(row.get(c) for c in cols),
+        )
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
     def log(self, level: str, component: str, message: str, detail: dict | None = None) -> None:
         self.conn.execute(

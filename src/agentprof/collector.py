@@ -20,16 +20,19 @@ import time
 from pathlib import Path
 
 from agentprof import clock, paths
+from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
+from agentprof.sampler.runaway import RunawayTracker, psutil_label
 from agentprof.sampler.selfmon import SelfMonitor
 from agentprof.store import Store, open_or_recover
 
 CRASH_WINDOW_S = 600
 CRASH_LIMIT = 5
+INCIDENT_EVERY_CYCLES = 60  # store closed pressure incidents about every 5 minutes
 
 
 class AlreadyRunning(RuntimeError):
@@ -88,6 +91,7 @@ class Collector:
             interval_s=c.docker_interval_s, max_backoff_s=c.docker_max_backoff_s
         )
         self.selfmon = SelfMonitor()
+        self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
         self.drift = clock.DriftDetector(interval_s=min(c.host_interval_s, c.proc_interval_s))
         self.next_proc_mono = 0
         self.last_prune_mono = 0
@@ -118,6 +122,12 @@ class Collector:
             rebuilt = self.ingester.rebuild_from_archive()
             store.log("info", "service", "rebuilt jobs from archived spool", {"files": rebuilt})
         store.log("info", "service", "collector started", {"pid": os.getpid()})
+        try:
+            done = incidents.backfill_once(store, self.cfg)
+            if done is not None:
+                store.log("info", "incidents", "backfilled incidents and runaways", done)
+        except Exception as exc:
+            store.log("error", "incidents", "backfill failed", {"error": repr(exc)[:200]})
 
     def close(self) -> None:
         if self.store is not None:
@@ -196,6 +206,7 @@ class Collector:
                     proc_rows = rows
                     host_row["pytest_runs"] = pst.pytest_runs
                     host_row["pytest_workers"] = pst.pytest_workers
+                    self._observe_runaways(pair.ts_utc, boot_id, pst)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -251,8 +262,41 @@ class Collector:
             except Exception:
                 pass
         self.last_sample_utc = pair.ts_utc
+        if self.cycles % INCIDENT_EVERY_CYCLES == 0:
+            try:
+                incidents.materialize(store, self.cfg)
+            except Exception as exc:
+                store.log("error", "incidents", "materialize failed", {"error": repr(exc)[:200]})
         self._maybe_prune(pair.mono_ns)
         self._write_status(cov)
+
+    def _observe_runaways(self, ts_utc: str, boot_id: int, pst) -> None:
+        """Runs inside the cycle transaction; a failure never costs the sample."""
+        assert self.store is not None
+        try:
+            rows, new = self.runaway.observe(
+                ts_utc, clock.parse_utc(ts_utc), boot_id, pst.procs, pst.pytest_pids
+            )
+            self.store.upsert_runaways(rows)
+            for r in new:
+                self.store.log(
+                    "warn",
+                    "runaway",
+                    f"runaway {r['kind']}: {r['name']} group reached "
+                    f"{r['peak_footprint_u64'] / 1024**3:.1f} GiB",
+                    {
+                        "kind": r["kind"],
+                        "root_pid": r["root_pid"],
+                        "is_pytest": r["is_pytest"],
+                        "label": r["label"],
+                        "procs": r["max_procs"],
+                    },
+                )
+        except Exception as exc:
+            self.selfmon.fail("runaway")
+            self.store.log(
+                "error", "runaway", "runaway tracking failed", {"error": repr(exc)[:200]}
+            )
 
     def _maybe_prune(self, mono_ns: int) -> None:
         req = paths.home() / "prune.request"

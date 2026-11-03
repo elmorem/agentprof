@@ -6,6 +6,7 @@ read-only against the database.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from collections import Counter, defaultdict
@@ -14,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 
 from agentprof import clock
 from agentprof.analysis import correlate as cx
+from agentprof.analysis import incidents as ix
 from agentprof.analysis import offload
 from agentprof.analysis.pressure import LABEL as PRESSURE_LABEL
 from agentprof.config import Config
@@ -60,6 +62,7 @@ LINT_RULES: dict[str, tuple[str, ...]] = {
     "queue": (L_QUEUE_OVERLAP,),
     "rejections": (L_BACKOFF, L_OBSERVATIONAL),
     "restarts": (L_OBSERVATIONAL, "upper bound"),
+    "incidents": (L_OBSERVATIONAL, L_AVAILABLE, L_SWAP_ACT),
     "metric_matrix": (L_UNSUPPORTED,),
 }
 
@@ -424,6 +427,13 @@ def build(
         present.add("restarts")
         md += _restarts_section(restarts)
 
+    # 6c. Pressure incidents & runaway processes ------------------------------------
+    incs = ix.load(conn, cfg, w.start_utc, w.end_utc)
+    runaways = ix.load_runaways(conn, w.start_utc, w.end_utc)
+    if incs or runaways:
+        present.add("incidents")
+        md += _incidents_section(incs, runaways, cfg)
+
     # Metric availability --------------------------------------------------------------
     md += [
         "## Metric availability on this host",
@@ -460,6 +470,128 @@ def build(
     if problems:
         text += "\n## Report lint warnings\n\n" + "\n".join(f"- {p}" for p in problems) + "\n"
     return Report(kind=kind, window=w, markdown=text, present=present, lint_problems=problems)
+
+
+PATTERN_TEXT = {
+    "runaway-spike": "runaway spike",
+    "runaway-leak": "runaway leak",
+    "test-load": "test load",
+    "many-processes": "many processes",
+}
+
+
+def _groups_text(top_json: str | None, n: int = 3) -> str:
+    try:
+        groups = json.loads(top_json or "[]")
+    except ValueError:
+        return DASH
+    parts = [f"{g['name']} {fb(g['footprint_u64'])} ×{g['n']}" for g in groups[:n]]
+    return ", ".join(parts) or DASH
+
+
+def _incidents_section(incs: list[dict], runaways: list[dict], cfg: Config) -> list[str]:
+    rc = cfg.runaway
+    md = [
+        "## 6c. Pressure incidents and runaway processes",
+        "",
+        f"An incident is a stretch at {L_OS_PRESSURE} warning or critical (stretches less than "
+        f"{rc.incident_merge_gap_s:g} s apart are joined). A runaway is a process group — a root "
+        "process and its same-family descendants, e.g. a pytest run and its xdist workers — whose "
+        f"combined footprint reached {rc.spike_gb:g} GiB — a *spike* if it got there fast (from "
+        f"half that size within {rc.spike_window_min:g} min, or {rc.spike_rate_gb_per_min:g} GiB/min "
+        f"on average), else a *leak* — or that was tracked over {rc.leak_age_min:g} min, exceeded "
+        f"{rc.leak_min_gb:g} GiB and grew by {rc.leak_growth_gb:g} GiB (*leak*). Both are kept "
+        "permanently, beyond sample retention. *Pattern* names what was present during the "
+        f"incident; it is {L_OBSERVATIONAL}, not an attribution.",
+        "",
+    ]
+    if incs:
+        rows = []
+        for i in incs[:50]:
+            refusals = f"{i.get('refusals_memory_pressure') or 0} / {i.get('refusals_total') or 0}"
+            rows.append(
+                [
+                    f"`{i['start_ts'][:19]}`" + ("" if i.get("closed", True) else " (ongoing)"),
+                    fs(i.get("duration_s")),
+                    LEVEL_NAMES.get(i.get("max_level"), str(i.get("max_level"))),
+                    fb(i.get("min_available_u64")),
+                    fb(i.get("max_compressor_u64")),
+                    fb(i.get("swapout_bytes_u64")),
+                    f"{fn(i.get('max_pytest_runs'), 0)} / {fn(i.get('max_pytest_workers'), 0)}",
+                    refusals,
+                    PATTERN_TEXT.get(i.get("pattern") or "", i.get("pattern") or DASH),
+                    _groups_text(i.get("top_groups_json")),
+                ]
+            )
+        total = sum(i.get("duration_s") or 0 for i in incs)
+        crit = sum(i.get("critical_s") or 0 for i in incs)
+        md += [
+            f"{len(incs)} incident(s), {fs(total)} at warning or worse, {fs(crit)} critical.",
+            "",
+            table(
+                [
+                    "Start (UTC)",
+                    "Time at ≥ warning",
+                    "Peak level",
+                    f"min {L_AVAILABLE}",
+                    "max compressor",
+                    f"{L_SWAP_ACT} out",
+                    "max pytest runs / workers",
+                    "refusals (memory pressure / all)",
+                    "Pattern",
+                    "Largest groups at the worst moment (footprint)",
+                ],
+                rows,
+            ),
+            "",
+        ]
+    else:
+        md += ["_No pressure incidents in this window._", ""]
+    if runaways:
+        rows = []
+        for r in runaways[:50]:
+            first, peak = r["first_seen_ts"], r["peak_ts"]
+            dt_min = (clock.parse_utc(peak) - clock.parse_utc(first)) / 60
+            growth = (r["peak_footprint_u64"] or 0) - (r["start_footprint_u64"] or 0)
+            rate = f" ({fb(growth / dt_min)}/min)" if dt_min >= 1 and growth > 0 else ""
+            tracked = clock.parse_utc(r["last_seen_ts"]) - clock.parse_utc(first)
+            pyt = {1: "yes", 0: "no"}.get(r.get("is_pytest"), "unknown")
+            rows.append(
+                [
+                    f"`{first[:19]}`",
+                    f"{r['name']} (pid {r['root_pid']})",
+                    r["kind"],
+                    fb(r["peak_footprint_u64"]),
+                    f"{fb(r['start_footprint_u64'])} → {fb(r['peak_footprint_u64'])}{rate}",
+                    fs(tracked),
+                    str(r.get("max_procs") or DASH),
+                    pyt,
+                    f"`{r['label']}`" if r.get("label") else DASH,
+                ]
+            )
+        md += [
+            "Runaway process groups:",
+            "",
+            table(
+                [
+                    "First seen (UTC)",
+                    "Group",
+                    "Kind",
+                    "Peak footprint",
+                    "Growth",
+                    "Tracked for",
+                    "Processes",
+                    "pytest",
+                    "Project",
+                ],
+                rows,
+            ),
+            "",
+            "Backfilled rows (from before detection existed) see only processes that were "
+            "stored at the time, so their sizes are lower bounds and pytest is unknown.",
+            "",
+        ]
+    return md
 
 
 def _rejections_section(rej: dict, gates: list[dict], cfg: Config) -> list[str]:

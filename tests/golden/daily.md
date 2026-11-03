@@ -111,6 +111,16 @@ Largest process groups at the last process sample (RSS sum (upper bound); footpr
 | idle-server | 1 | 2.00 GiB | 2.00 GiB |
 | 2.1.309 | 1 | 700 MiB | 400 MiB |
 
+## 6c. Pressure incidents and runaway processes
+
+An incident is a stretch at macOS pressure level warning or critical (stretches less than 120 s apart are joined). A runaway is a process group — a root process and its same-family descendants, e.g. a pytest run and its xdist workers — whose combined footprint reached 16 GiB — a *spike* if it got there fast (from half that size within 10 min, or 1.5 GiB/min on average), else a *leak* — or that was tracked over 20 min, exceeded 4 GiB and grew by 2 GiB (*leak*). Both are kept permanently, beyond sample retention. *Pattern* names what was present during the incident; it is observational, not an attribution.
+
+1 incident(s), 40.0 min at warning or worse, 5.0 min critical.
+
+| Start (UTC) | Time at ≥ warning | Peak level | min available memory (estimate) | max compressor | swap activity out | max pytest runs / workers | refusals (memory pressure / all) | Pattern | Largest groups at the worst moment (footprint) |
+|---|---|---|---|---|---|---|---|---|---|
+| `2026-10-31T11:00:00` | 40.0 min | critical | 6.00 GiB | 14.00 GiB | 960 MiB | 8 / 16 | 0 / 7 | test load | com.apple.Virtualization.VirtualMachine 6.00 GiB ×1, idle-server 2.00 GiB ×1, 2.1.309 400 MiB ×1 |
+
 ## Metric availability on this host
 
 | Metric | Status |

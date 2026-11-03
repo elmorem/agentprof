@@ -73,6 +73,24 @@ class LimiterConfig:
 
 
 @dataclass
+class RunawayConfig:
+    """Thresholds for runaway-process detection and pressure-incident grouping.
+
+    A *group* is a root process plus its same-family descendants (e.g. a pytest run and its
+    xdist workers); its size is the sum of their ``phys_footprint``.
+    """
+
+    track_min_gb: float = 1.0  # groups below this are not tracked at all
+    spike_gb: float = 16.0  # flagged as soon as a group reaches this size
+    spike_window_min: float = 10.0  # from spike_gb/2 to spike_gb within this long -> "spike"
+    spike_rate_gb_per_min: float = 1.5  # ... or grew at least this fast on average -> "spike"
+    leak_min_gb: float = 4.0  # 'leak': at least this big ...
+    leak_age_min: float = 20.0  # ... running at least this long ...
+    leak_growth_gb: float = 2.0  # ... and grown this much since first tracked
+    incident_merge_gap_s: float = 120.0  # warning stretches closer than this are one incident
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -103,6 +121,7 @@ class Config:
     storage: StorageConfig = field(default_factory=StorageConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
+    runaway: RunawayConfig = field(default_factory=RunawayConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -168,6 +187,7 @@ def load(path: Path | None = None) -> Config:
             "storage",
             "report",
             "limiter",
+            "runaway",
             "offload",
             "discovery",
         ):
@@ -226,6 +246,17 @@ max_runs = 8                 # pytest-guard.sh MAX_CONCURRENT_RUNS (invocations)
 max_workers = 2              # pytest-guard.sh MAX_WORKERS (xdist workers per run)
 mode = "rejecting"           # the guard denies; agents retry after a back-off
 backoff_window_min = 15      # rejection -> next job in the same session within this window
+
+[runaway]
+# A group = a root process + same-family descendants (a pytest run and its xdist workers).
+track_min_gb = 1.0           # groups smaller than this are ignored
+spike_gb = 16.0              # flag any group reaching this combined footprint
+spike_window_min = 10        # half of spike_gb -> spike_gb within this long -> "spike"
+spike_rate_gb_per_min = 1.5  #   ... or an average growth at least this fast -> "spike"
+leak_min_gb = 4.0            # "leak": at least this big,
+leak_age_min = 20            #   running at least this long,
+leak_growth_gb = 2.0         #   and grown this much since first tracked
+incident_merge_gap_s = 120   # pressure stretches closer than this form one incident
 
 [outcome]
 infra_exit_codes = [126, 127]

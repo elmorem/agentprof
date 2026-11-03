@@ -763,3 +763,37 @@ decision table. Changes made so the pilot captures it:
    macOS pressure level is warning or critical (fails open; `ALLOW_HEAVY_PYTEST=1` bypasses).
    Recorded as `memory_pressure` rejections, which count toward rejection back-off like
    `concurrency`. Watch in the pilot how often this fires and whether freezes stop.
+
+### M.7 Runaway processes and durable incidents (2026-11-03)
+
+The 48-hour pilot showed that most warning stretches coincided with **one process group**, not
+with the pytest run count the limiter controls:
+
+* **spikes** — a Python process (one confirmed by a crash report as using DuckDB, whose default
+  memory limit is 80 % of RAM) reaching 58–68 GB in one to three minutes, ten times in 48 h; also
+  a `grep` at 26.6 GB;
+* **leaks** — a `pytest tests/unit` run with two xdist workers that grew to ~32 GB over 80
+  minutes and held macOS at warning (18.7 GB swapped out, 32 refusals) until it was stopped.
+
+The leaking workers had ~60 MB resident but ~13 GB of `phys_footprint` (compressed/swapped),
+so the RSS threshold hid them. Changes (migration 007):
+
+1. **Footprint for every own process** each cycle (~1.4 ms for ~600 processes); a process is
+   stored if its footprint (not only RSS) exceeds `min_rss_mb`.
+2. **Runaway tracker** (`sampler/runaway.py`): groups a root process with same-family
+   descendants (pytest + workers = one group), sums footprints, and flags a group that reaches
+   `spike_gb` (16) — *spike* if it got there from half that size within `spike_window_min` (10)
+   or at ≥ `spike_rate_gb_per_min` (1.5) on average, else *leak* — or that is tracked
+   `leak_age_min` (20) while ≥ `leak_min_gb` (4) and grown ≥ `leak_growth_gb` (2). Records pid,
+   size history, process count, pytest or not, and the project folder of the owning Claude
+   session (last two path components; full path hashed). Observes only.
+3. **Durable tables** `runaway` and `pressure_incident`, exempt from retention and the size cap.
+   Incidents (stretches at ≥ warning, joined if < 120 s apart) record duration, peak level, min
+   available memory, max compressor, swap in/out, pytest runs/workers, refusals, the largest
+   groups at the worst moment, overlapping runaways and a *pattern* label (runaway-spike,
+   runaway-leak, test-load, many-processes — what was present, not an attribution). The
+   collector stores closed incidents every 60 cycles.
+4. **Backfill**: on first start after the upgrade the collector replays stored history once
+   (`meta.incidents_backfilled`). Backfilled runaways see only processes that were stored at the
+   time, so sizes are lower bounds and `is_pytest` is unknown.
+5. Report section **6c** and `agentprof incidents [--since | --days N] [--json]`.

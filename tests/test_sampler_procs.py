@@ -14,6 +14,9 @@ JOB = ActiveJob(job_id="job-1", pgid=100, requested_epoch=T0)
 
 
 def sampler(plist, pgids, **kw):
+    # Fake pids must never be looked up in the real kernel: a live process that happens to
+    # have the same pid would make footprint-based thresholds machine-dependent.
+    kw.setdefault("footprint_fn", lambda _pid: None)
     return ProcessSampler(
         psutil_mod=FakePsutilProcs(plist),
         getpgid=lambda pid: pgids[pid],
@@ -201,3 +204,27 @@ def test_fast_walker_extends_truncated_names(tmp_path):
     finally:
         p.kill()
         p.wait()
+
+
+def test_compressed_process_is_visible_through_footprint():
+    """A leaking xdist worker can have ~60 MB resident but ~13 GB of footprint (compressed
+    and swapped memory). It must be stored and reported to runaway detection."""
+    gib = 1024**3
+    plist = [
+        FakeProc(proc_info(30, 1, T0, cpu=(0.0, 0.0), rss=60 * 2**20, name="Python")),
+        FakeProc(proc_info(31, 30, T0, cpu=(0.0, 0.0), rss=60 * 2**20, name="Python")),
+    ]
+    fps = {30: 19 * gib, 31: 13 * gib}
+    s = ProcessSampler(
+        psutil_mod=FakePsutilProcs(plist),
+        getpgid=lambda pid: 30,
+        uid=501,
+        fast_path=False,
+        footprint_fn=fps.get,
+    )
+    rows, st = s.sample("t", 1, "h", 1, [])
+    r = rows_by_pid(rows)
+    assert set(r) == {30, 31}, "stored because footprint exceeds the resident threshold"
+    assert r[31]["phys_footprint_u64"] == 13 * gib
+    assert {p.pid: p.footprint for p in st.procs} == fps
+    assert st.procs[1].ppid == 30 and st.procs[1].ctime_ns == int(T0 * 1e9)

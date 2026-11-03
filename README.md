@@ -97,6 +97,7 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `note [job_id] [text…] [--event granted]` | Attach a note / manual `granted` event |
 | `gate --reason R [--running N --limit M] [--session ID]` | Record a limiter rejection (called by the pytest guard hook) |
 | `report [--daily\|--weekly] [--since ISO] [--out F] [--no-save]` | Markdown report |
+| `incidents [--days N] [--since ISO] [--json]` | Memory-pressure incidents and runaway process groups (kept permanently) |
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
 | `prune [--now]` | Retention + size cap (delegated to the collector while it holds the writer lock) |
 | `config [--init]` | Show effective config / write a default `config.toml` |
@@ -125,6 +126,11 @@ max_runs = 8             # pytest-guard.sh MAX_CONCURRENT_RUNS (invocations)
 max_workers = 2          # pytest-guard.sh MAX_WORKERS (xdist workers per run)
 mode = "rejecting"
 backoff_window_min = 15
+
+[runaway]
+spike_gb = 16.0          # a process group reaching this footprint is a runaway
+leak_age_min = 20        # ... or one tracked this long while >= leak_min_gb and still growing
+leak_min_gb = 4.0
 ```
 
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
@@ -177,7 +183,16 @@ run-up to the next one, the collector records:
   is not required);
 * every commit with `synchronous=FULL`, so a forced restart does not lose the final minutes.
 
-Reports then include **"Before each restart"**: the last 15 minutes of the previous boot
+* every own process's real memory footprint (including compressed and swapped memory, which
+  RSS misses), grouped into process trees (a pytest run and its xdist workers are one group);
+  groups that **spike** (≥ 16 GB, reached fast) or **leak** (tracked 20+ min, ≥ 4 GB and still
+  growing) are recorded as *runaways* with their project folder;
+* every stretch at macOS pressure warning or worse as a permanent **incident** (kept beyond the
+  14-day sample retention) with swap, pytest load, refusals, the largest groups and any runaway
+  present.
+
+`agentprof incidents` lists them (`--days N`, `--since ISO`, `--json`); reports show them in
+section 6c. Reports then include **"Before each restart"**: the last 15 minutes of the previous boot
 (pressure level, available memory, compressor, swap occupancy and activity, pytest runs /
 workers, CPU), collector stalls, the largest process groups, and how long the collector was
 silent before the reboot. `agentprof doctor` also lists macOS Jetsam (memory-emergency) and

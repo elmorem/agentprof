@@ -240,6 +240,43 @@ def cmd_report(a) -> int:
     return 0
 
 
+def cmd_incidents(a) -> int:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from agentprof import clock, config, paths
+    from agentprof.analysis import incidents, report
+    from agentprof.store import Store
+
+    cfg = config.load()
+    try:
+        store = Store.open_readonly(paths.db_path())
+    except FileNotFoundError:
+        print(
+            "agentprof incidents: no database yet — run `agentprof start` first.", file=sys.stderr
+        )
+        return 1
+    now = datetime.now(UTC)
+    if a.since:
+        start = datetime.fromisoformat(a.since.replace("Z", "+00:00"))
+        start = start if start.tzinfo else start.replace(tzinfo=UTC)
+    else:
+        start = now - timedelta(days=a.days)
+    start_utc = clock.format_utc(int(start.timestamp() * 1e9))
+    end_utc = clock.format_utc(int(now.timestamp() * 1e9))
+    try:
+        incs = incidents.load(store.conn, cfg, start_utc, end_utc)
+        runs = incidents.load_runaways(store.conn, start_utc, end_utc)
+    finally:
+        store.close()
+    if a.json:
+        print(json.dumps({"incidents": incs, "runaways": runs}, indent=2, default=str))
+    else:
+        print(f"Window (UTC): {start_utc} → {end_utc}\n")
+        print("\n".join(report._incidents_section(incs, runs, cfg)).rstrip())
+    return 0
+
+
 def cmd_export(a) -> int:
     from datetime import UTC, datetime
     from pathlib import Path
@@ -405,6 +442,12 @@ def build_parser():
     s.add_argument("--out", help="write the report to this file")
     s.add_argument("--no-save", action="store_true", help="print only; do not save under reports/")
     s.set_defaults(func=cmd_report)
+
+    s = sub.add_parser("incidents", help="memory-pressure incidents and runaway process groups")
+    s.add_argument("--since", help="ISO-8601 start (UTC if no offset)")
+    s.add_argument("--days", type=float, default=7.0, help="look back this many days (default 7)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_incidents)
 
     s = sub.add_parser("export", help="redacted zip of reports, aggregates and a scrubbed DB copy")
     s.add_argument("--redacted", action=argparse.BooleanOptionalAction, default=True)

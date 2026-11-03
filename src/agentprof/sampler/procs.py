@@ -20,7 +20,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import psutil
 
@@ -80,6 +80,19 @@ class ProcCycleStats:
     vanished: int = 0
     pytest_runs: int = 0
     pytest_workers: int = 0
+    # Every own process this cycle, for runaway-group detection (not stored as-is).
+    procs: list = field(default_factory=list)
+    pytest_pids: set = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class ProcRecord:
+    pid: int
+    ppid: int
+    ctime_ns: int  # create time, epoch nanoseconds
+    name: str
+    footprint: int | None
+    threads: int | None = None
 
 
 class _Info(dict):
@@ -210,8 +223,10 @@ class ProcessSampler:
         getpgid: Callable[[int], int] = os.getpgid,
         uid: int | None = None,
         fast_path: bool = True,
+        footprint_fn: Callable[[int], int | None] = footprint.phys_footprint,
     ) -> None:
         self.ps = psutil_mod
+        self.footprint_fn = footprint_fn
         self.getpgid = getpgid
         self.min_cpu = min_cpu_percent
         self.min_rss = int(min_rss_mb * 1024 * 1024)
@@ -256,7 +271,7 @@ class ProcessSampler:
         by_pgid = {j.pgid: j for j in jobs}
         leaders = {j.pgid: j for j in jobs}  # the job's child is its group leader
 
-        seen: list[tuple] = []  # (info, ident, pgid)
+        seen: list[tuple] = []  # (info, ident, pgid, footprint)
         pytest_pids: set[int] = set()
         python_children: list[int] = []  # ppids of non-pytest python processes
         parent: dict[int, int] = {}
@@ -281,7 +296,22 @@ class ProcessSampler:
             except (ProcessLookupError, PermissionError, OSError):
                 pgid = -1
             ident = (pid, int(ct * 1e9))
-            seen.append((info, ident, pgid))
+            # Footprint for every own process (~1.4 ms for ~600 processes): a process whose
+            # memory is mostly compressed or swapped has a small RSS but a large footprint,
+            # and would otherwise be invisible.
+            fp = self.footprint_fn(pid)
+            seen.append((info, ident, pgid, fp))
+            mem = info.get("memory_info")
+            stats.procs.append(
+                ProcRecord(
+                    pid=pid,
+                    ppid=info.get("ppid") or 0,
+                    ctime_ns=ident[1],
+                    name=info.get("name") or "?",
+                    footprint=fp if fp is not None else (mem.rss if mem is not None else None),
+                    threads=info.get("num_threads"),
+                )
+            )
             if PYTHON_NAME_RE.match(info.get("name") or ""):
                 argv = self._python_argv(pid, ident)
                 if argv and PYTEST_ARGV_RE.search(argv) and "agentprof run" not in argv:
@@ -290,11 +320,12 @@ class ProcessSampler:
                     python_children.append(info.get("ppid") or 0)
 
         stats.pytest_runs = len(pytest_pids)
+        stats.pytest_pids = pytest_pids
         stats.pytest_workers = sum(1 for ppid in python_children if ppid in pytest_pids)
 
         rows: list[dict] = []
         live: set[tuple[int, int]] = set()
-        for info, ident, pgid in seen:
+        for info, ident, pgid, fp in seen:
             live.add(ident)
             pid, ctime_ns = ident
             ct_epoch = ctime_ns / 1e9
@@ -319,7 +350,11 @@ class ProcessSampler:
             rss = mem.rss if mem is not None else None
             name = info.get("name")
             active = job_id is not None or (cpu_pct is not None and cpu_pct >= self.min_cpu)
-            resident = (rss is not None and rss >= self.min_rss) or is_docker_vm(name)
+            resident = (
+                (rss is not None and rss >= self.min_rss)
+                or (fp is not None and fp >= self.min_rss)
+                or is_docker_vm(name)
+            )
             if not (active or resident):
                 continue
             stats.n_interesting += 1
@@ -350,7 +385,7 @@ class ProcessSampler:
                 "vms_u64": mem.vms if mem is not None else None,
                 "uss_u64": None,
                 "uss_sampled": 0,
-                "phys_footprint_u64": footprint.phys_footprint(pid),
+                "phys_footprint_u64": fp,
                 "num_threads": info.get("num_threads"),
                 "job_id": job_id,
                 "attribution": attribution,
