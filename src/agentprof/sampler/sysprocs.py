@@ -26,6 +26,9 @@ from dataclasses import dataclass
 from agentprof.sampler.procs import ProcRecord
 
 GIB = 1024**3
+# ps reports elapsed time in whole seconds, so a start time derived from it moves by up to a
+# second (more with clock adjustments) between samples. Within this window it is the same process.
+START_JITTER_NS = 2_000_000_000
 PS_CMD = ["/bin/ps", "-axo", "pid=,ppid=,uid=,rss=,etime=,comm="]
 TOP_CMD = ["/usr/bin/top", "-l", "1", "-o", "mem", "-n", "25", "-stats", "pid,uid,mem"]
 _ETIME_RE = re.compile(r"^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$")
@@ -73,7 +76,8 @@ def parse_ps(text: str, now_epoch: float, skip_uid: int) -> list[SysProc]:
         age = parse_etime(parts[4])
         if age is None:
             continue
-        # Start time from elapsed time: whole seconds, so identity is (pid, start rounded).
+        # Start time from elapsed time: whole seconds, so it jitters between calls; the
+        # sampler keeps it stable per process (START_JITTER_NS).
         ctime_ns = round(now_epoch - age) * 1_000_000_000
         out.append(SysProc(pid, ppid, uid, rss_kb * 1024, ctime_ns, os.path.basename(parts[5])))
     return out
@@ -126,6 +130,7 @@ class SystemProcessSampler:
         self.top_proc: subprocess.Popen | None = None
         self.last_top_mono = -(10**18)
         self.footprints: dict[int, tuple[int, int]] = {}  # pid -> (ctime_ns, bytes) from top
+        self.starts: dict[int, int] = {}  # pid -> the start time first derived for it
         self.failures = 0
 
     def due(self, mono_ns: int) -> bool:
@@ -153,6 +158,13 @@ class SystemProcessSampler:
         except Exception:
             self.failures += 1
             return [], []
+        # Keep each process's identity stable: a start time within the jitter window of the one
+        # first seen for this pid is that same process (a reused pid starts later than this).
+        for p in procs:
+            prev = self.starts.get(p.pid)
+            if prev is not None and abs(p.ctime_ns - prev) <= START_JITTER_NS:
+                p.ctime_ns = prev
+        self.starts = {p.pid: p.ctime_ns for p in procs}
         by_pid = {p.pid: p for p in procs}
 
         for pid, fp in self._collect_top().items():

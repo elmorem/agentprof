@@ -111,6 +111,24 @@ def test_footprint_dropped_when_pid_is_reused():
     assert 129 not in s.footprints
 
 
+def test_start_time_jitter_keeps_one_process_identity():
+    # ps elapsed time is whole seconds: at NOW+0.6 with 198 s elapsed the derived start rounds to
+    # NOW-197, at NOW+15.4 with 213 s elapsed to NOW-198 - the same fseventsd both times.
+    s = sp.SystemProcessSampler(uid=501, run_ps=lambda: ps_text(4), start_top=FakeTop)
+    assert round(NOW + 0.6 - 198) != round(NOW + 15.4 - 213), "the raw values do differ"
+    _rows, first = s.sample("t1", 0, NOW + 0.6, "h", 1)
+    s.run_ps = lambda: ps_text(4).replace("03:18", "03:33")
+    rows, second = s.sample("t2", 15 * NS, NOW + 15.4, "h", 1)
+    fse1 = {r.name: r for r in first}["fseventsd"]
+    fse2 = {r.name: r for r in second}["fseventsd"]
+    assert fse1.ctime_ns == fse2.ctime_ns, "one identity for runaway tracking"
+    assert {r["name"]: r for r in rows}["fseventsd"]["ctime_mono_ns"] == fse1.ctime_ns
+    assert s.footprints[129][1] == 19 * GIB
+    s.run_ps = lambda: ps_text(4).replace("03:18", "03:49")  # NOW+30.4-229 rounds to NOW-199
+    s.sample("t3", 30 * NS, NOW + 30.4, "h", 1)
+    assert s.footprints[129][1] == 19 * GIB, "top's footprint is kept, not dropped as a new pid"
+
+
 def test_ps_failure_is_counted_not_raised():
     def boom():
         raise OSError("no ps")
