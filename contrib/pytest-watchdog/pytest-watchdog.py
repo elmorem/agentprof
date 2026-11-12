@@ -8,13 +8,17 @@ process tree (pytest, its xdist workers and anything they spawn). phys_footprint
 compressed and swapped memory, unlike RSS: a leaking worker can show ~60 MB resident while
 holding ~13 GB.
 
-* At --warn-gb a note is left once for the session (no action).
-* At --max-gb the run's processes get SIGTERM, then SIGKILL after --grace seconds, and a note
+* At --warn-gb (default 4) a note is left once for the session (no action).
+* At --max-gb (default 8) the run's processes get SIGTERM, then SIGKILL after --grace seconds, and a note
   explains why. Only processes in that run's tree are signalled - never anything else.
 
 Notes are delivered to the agent by pytest-watchdog-notify.sh (a PostToolUse hook). One
 watchdog per anchor (flock); later pytest commands from the same session just refresh its
 idle timer. It exits once no run is left and nothing new was started for --idle seconds.
+
+``--machine-total`` instead prints the combined footprint of every pytest run on this machine
+(all sessions, this user) in bytes and exits; pytest-guard.sh uses it to refuse new runs while
+the runs already going hold too much memory together.
 
 Standard library only; runs on macOS's /usr/bin/python3 (3.9).
 """
@@ -68,6 +72,19 @@ def children(pid: int) -> list[int]:
     return [buf[i] for i in range(max(0, min(n, 4096))) if buf[i] > 0]
 
 
+def all_pids() -> list[int]:
+    n = _libproc.proc_listallpids(None, 0)
+    buf = (ctypes.c_int * (max(n, 0) + 256))()
+    n = _libproc.proc_listallpids(buf, ctypes.sizeof(buf))
+    return [buf[i] for i in range(max(0, min(n, len(buf)))) if buf[i] > 0]
+
+
+def name(pid: int) -> str:
+    buf = ctypes.create_string_buffer(256)
+    n = _libproc.proc_name(pid, buf, ctypes.sizeof(buf))
+    return buf.value.decode("utf-8", "replace") if n > 0 else ""
+
+
 def footprint(pid: int) -> int:
     info = _RusageInfoV0()
     if _libproc.proc_pid_rusage(pid, 0, ctypes.byref(info)) != 0:
@@ -101,8 +118,10 @@ def alive(pid: int) -> bool:
 
 
 class ProcTable:
-    """The live process table; tests substitute a fake with the same three methods."""
+    """The live process table; tests substitute a fake with the same methods."""
 
+    all_pids = staticmethod(all_pids)
+    name = staticmethod(name)
     children = staticmethod(children)
     footprint = staticmethod(footprint)
     argv = staticmethod(argv)
@@ -145,11 +164,36 @@ def pytest_runs(table, anchor: int, argv_cache: dict) -> dict[int, list[int]]:
             a = table.argv(pid)
             is_python = bool(a) and bool(PYTHON_RE.match(os.path.basename(a[0])))
             argv_cache[pid] = " ".join(a) if is_python else ""
-        if PYTEST_ARGV_RE.search(argv_cache[pid]) and "agentprof run" not in argv_cache[pid]:
+        if is_run(argv_cache[pid]):
             tree = [pid, *descendants(table, pid)]
             runs[pid] = tree
             claimed.update(tree)
     return runs
+
+
+def is_run(argv_text: str) -> bool:
+    return bool(PYTEST_ARGV_RE.search(argv_text)) and "agentprof run" not in argv_text
+
+
+def machine_runs(table) -> dict[int, list[int]]:
+    """``{pytest_root_pid: [pids in its tree]}`` for every pytest run on the machine that this
+    user can read (other users' argv is not readable). Nested runs belong to the outer run."""
+    roots = []
+    for pid in table.all_pids():
+        if not PYTHON_RE.match(table.name(pid) or ""):  # cheap filter before reading argv
+            continue
+        a = table.argv(pid)
+        if a and PYTHON_RE.match(os.path.basename(a[0])) and is_run(" ".join(a)):
+            roots.append(pid)
+    trees = {r: [r, *descendants(table, r)] for r in roots}
+    nested = {p for r, t in trees.items() for p in t if p != r}
+    return {r: t for r, t in trees.items() if r not in nested}
+
+
+def machine_total(table) -> int:
+    """Combined footprint (bytes) of every pytest run on the machine; a pid counted once."""
+    pids = {p for tree in machine_runs(table).values() for p in tree}
+    return sum(table.footprint(p) for p in pids)
 
 
 def gb(n: int) -> str:
@@ -272,13 +316,23 @@ def record(events: list[tuple[int, int]], max_gb: float) -> None:
 
 def main(args: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--anchor", type=int, required=True, help="Claude Code process to watch under")
-    ap.add_argument("--max-gb", type=float, default=float(os.environ.get("PYTEST_WATCHDOG_MAX_GB", 12)))
-    ap.add_argument("--warn-gb", type=float, default=float(os.environ.get("PYTEST_WATCHDOG_WARN_GB", 8)))
+    ap.add_argument("--anchor", type=int, help="Claude Code process to watch under")
+    ap.add_argument(
+        "--machine-total",
+        action="store_true",
+        help="print the combined footprint (bytes) of all pytest runs on this machine and exit",
+    )
+    ap.add_argument("--max-gb", type=float, default=float(os.environ.get("PYTEST_WATCHDOG_MAX_GB", 8)))
+    ap.add_argument("--warn-gb", type=float, default=float(os.environ.get("PYTEST_WATCHDOG_WARN_GB", 4)))
     ap.add_argument("--interval", type=float, default=2.0)
     ap.add_argument("--grace", type=float, default=5.0)
     ap.add_argument("--idle", type=float, default=90.0, help="exit after this long with no run")
     a = ap.parse_args(args)
+    if a.machine_total:
+        print(machine_total(ProcTable()))
+        return 0
+    if a.anchor is None:
+        ap.error("--anchor is required")
 
     os.makedirs(STATE_DIR, exist_ok=True)
     # Held open for the whole run: the flock is what makes this one watchdog per session.

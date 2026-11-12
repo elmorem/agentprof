@@ -799,8 +799,9 @@ so the RSS threshold hid them. Changes (migration 007):
 5. Report section **6c** and `agentprof incidents [--since | --days N] [--json]`.
 6. **pytest watchdog** (`contrib/pytest-watchdog/`, installed into `~/.claude/hooks/` with
    Mark's approval): started by the guard for each allowed pytest command; stops a session's
-   run whose process tree exceeds 12 GB of footprint and tells the agent via a PostToolUse
-   note. Command rewriting (`updatedInput`) was rejected because RTK's hook already rewrites
+   run whose process tree exceeds 8 GB of footprint (12 GB until 2026-11-09) and tells the
+   agent via a PostToolUse note. Since 2026-11-09 the guard also refuses a new run while all
+   pytest runs on the machine hold 16 GB or more together (`--machine-total`). Command rewriting (`updatedInput`) was rejected because RTK's hook already rewrites
    pytest commands and two rewrites of one command are not guaranteed to compose.
 
 ### M.8 System daemons and CPU-saturation incidents (2026-11-03)

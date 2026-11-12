@@ -79,7 +79,8 @@ command it now also starts `~/.claude/hooks/pytest-watchdog.py` for that Claude 
 
 * follows only that session's pytest runs (Python processes under the session's `claude`
   process) and sums each run's whole process tree by `phys_footprint` every 2 s;
-* warns at 8 GB and **stops the run at 12 GB** (SIGTERM, then SIGKILL after 5 s) - only that
+* warns at 4 GB and **stops the run at 8 GB** (SIGTERM, then SIGKILL after 5 s; 8 / 12 GB until
+  2026-11-09) - only that
   run's processes, never the shell or anything else (`PYTEST_WATCHDOG_MAX_GB` /
   `PYTEST_WATCHDOG_WARN_GB` override; `ALLOW_HEAVY_PYTEST=1` skips the guard and the watchdog);
 * leaves a note that `pytest-watchdog-notify.sh` (a PostToolUse hook) shows the agent, so it
@@ -88,6 +89,16 @@ command it now also starts `~/.claude/hooks/pytest-watchdog.py` for that Claude 
 * is detached from the guard's decision, ~8 MB and near-zero CPU, one per session (flock), and
   exits 90 s after the session's last run. It does not rewrite commands, so it cannot conflict
   with RTK's command-rewriting hook.
+
+**Combined test-memory cap (applied 2026-11-09; previous guard kept as
+`pytest-guard.sh.bak-2026-11-09-pre-total-cap`).** Runs that each stay under the per-run limit
+can still add up: on 2026-11-09 nine concurrent runs (~24 GB across 20 test processes) plus a
+growing `VBCSCompiler` held macOS at memory-pressure warning for 16.5 minutes. Before allowing a
+pytest command the guard now runs `pytest-watchdog.py --machine-total` (~0.1 s), the combined
+`phys_footprint` of every pytest run's process tree on the machine (all sessions), and refuses
+the command at 16 GB or more (`PYTEST_TOTAL_MAX_GB` overrides). Refusals are recorded as
+`agentprof gate --reason other --source pytest-guard-total`. It fails open if the measurement
+fails.
 
 This is the one piece of the toolkit that acts; agentprof itself still only observes.
 

@@ -31,6 +31,12 @@ class FakeTable:
         # pid -> (ppid, argv, footprint_gb)
         self.procs = dict(procs)
 
+    def all_pids(self):
+        return list(self.procs)
+
+    def name(self, pid):
+        return os.path.basename(self.procs[pid][1].split()[0]) if pid in self.procs else ""
+
     def children(self, pid):
         return [p for p, (pp, _a, _f) in self.procs.items() if pp == pid]
 
@@ -102,6 +108,50 @@ def test_warns_then_stops_only_the_runaway_run():
     sent.clear()
     dog.step(kill=lambda p, s: sent.append((p, s)), sleep=lambda _s: None)
     assert sent == [], "a run is stopped once"
+
+
+def test_machine_total_sums_every_sessions_runs_once():
+    procs = session(run_a_gb=(1, 2, 3), run_b_gb=(0.5,))
+    procs[203] = (201, "/usr/bin/Python -m pytest inner", 0.25)  # nested: part of run 200
+    procs[130] = (100, "/usr/bin/Python /x/agentprof run -- pytest -q", 0.05)  # wrapper
+    procs[600] = (1, "/bin/zsh -c pytest tests -n 2", 0.01)  # a shell, never a run
+    runs = wd.machine_runs(FakeTable(procs))
+    assert set(runs) == {200, 300, 500}, "all sessions' runs, outer runs only"
+    assert sorted(runs[200]) == [200, 201, 202, 203]
+    # 1 + 2 + 3 + 0.25 (run 200) + 0.5 (run 300) + 40 (run 500 of another session)
+    assert wd.machine_total(FakeTable(procs)) == int(46.75 * GIB)
+    assert wd.machine_total(FakeTable({100: (1, "claude", 0.7)})) == 0
+
+
+def test_default_limits():
+    import inspect
+
+    src = inspect.getsource(wd.main)
+    assert '"PYTEST_WATCHDOG_MAX_GB", 8' in src and '"PYTEST_WATCHDOG_WARN_GB", 4' in src
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS libproc")
+def test_machine_total_cli_on_the_real_process_table(tmp_path):
+    (tmp_path / "fakebin").mkdir()
+    hog = tmp_path / "fakebin" / "pytest"  # argv ".../fakebin/pytest" reads as a pytest run
+    hog.write_text("b = bytearray(b'\\x01') * (200 * 1024 * 1024)\nimport time\ntime.sleep(30)\n")
+    run = subprocess.Popen([sys.executable, str(hog)])
+    try:
+        deadline = time.time() + 10
+        total = 0
+        while time.time() < deadline and total < 200 * 1024**2:
+            out = subprocess.run(
+                ["/usr/bin/python3", str(ROOT / "pytest-watchdog.py"), "--machine-total"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            total = int(out)
+            time.sleep(0.2)
+        assert total >= 200 * 1024**2, "the fake run's footprint is counted"
+    finally:
+        run.kill()
+        run.wait()
 
 
 def test_short_strips_interpreter_paths():
