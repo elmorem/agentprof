@@ -82,6 +82,11 @@ def test_enrich_counts_refusals_top_groups_and_pattern(store):
             "category) VALUES (?, 'test-host', ?, 0, 'rejected', ?, 'pytest')",
             (f"a{k}", ts(T0 + 20 + k), reason),
         )
+    store.conn.execute(  # a watchdog warning refuses nothing: not a refusal
+        "INSERT INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, reason, "
+        "category) VALUES ('w1', 'test-host', ?, 0, 'warned', 'other', 'pytest')",
+        (ts(T0 + 25),),
+    )
     worst = ts(T0 + 5 * 12)
     for pid, name, gb in [(1, "Python", 9), (2, "Python", 6), (3, "2.1.307", 5)]:
         store.conn.execute(

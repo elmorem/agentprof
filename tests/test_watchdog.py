@@ -94,6 +94,8 @@ def test_warns_then_stops_only_the_runaway_run():
     sent = []
     assert dog.step(kill=lambda p, s: sent.append((p, s)), sleep=lambda _s: None) == 2
     assert sent == [] and len(dog.notes) == 1 and "warning" in dog.notes[0]
+    assert dog.events == [("warned", 200, 9 * GIB, 8.0)], "a warning is recorded too"
+    dog.events.clear()
     assert dog.step(kill=lambda p, s: sent.append((p, s)), sleep=lambda _s: None) == 2
     assert len(dog.notes) == 1, "warned once per run"
 
@@ -103,11 +105,25 @@ def test_warns_then_stops_only_the_runaway_run():
     assert {p for p, s in sent if s == signal.SIGKILL} == {200, 201, 202}
     assert all(p not in (300, 400, 500, 100, 110) for p, _s in sent)
     assert "STOPPED" in dog.notes[-1] and "12.5 GB" in dog.notes[-1]
-    assert dog.events == [(200, int(12.5 * GIB))]
+    assert dog.events == [("rejected", 200, int(12.5 * GIB), 12.0)]
 
     sent.clear()
     dog.step(kill=lambda p, s: sent.append((p, s)), sleep=lambda _s: None)
     assert sent == [], "a run is stopped once"
+
+
+def test_record_sends_decision_and_limit(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wd.subprocess, "run", lambda argv, **_kw: calls.append(argv))
+    events = [("warned", 200, int(4.5 * GIB), 4.0), ("rejected", 200, int(9.2 * GIB), 8.0)]
+    wd.record(events)
+    assert events == [], "sent events are cleared"
+    got = [
+        (c[c.index("--decision") + 1], c[c.index("--running") + 1], c[c.index("--limit") + 1])
+        for c in calls
+    ]
+    assert got == [("warned", "4", "4"), ("rejected", "9", "8")]
+    assert all(c[c.index("--source") + 1] == "pytest-watchdog" for c in calls)
 
 
 def test_machine_total_sums_every_sessions_runs_once():

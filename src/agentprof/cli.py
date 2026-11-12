@@ -201,6 +201,7 @@ def cmd_gate(a) -> int:
         session=a.session or None,
         cwd=a.cwd or None,
         source=a.source,
+        decision=a.decision,
     )
     return 0  # never affects the caller
 
@@ -432,6 +433,9 @@ def build_parser():
     s.add_argument("--session", help="Claude Code session id (hashed before storage)")
     s.add_argument("--cwd", help="working directory (hashed before storage)")
     s.add_argument("--source", default="pytest-guard")
+    s.add_argument(
+        "--decision", default="rejected", help="rejected | warned (a warning refuses nothing)"
+    )
     s.set_defaults(func=cmd_gate)
 
     s = sub.add_parser("report", help="Markdown report to stdout and reports/")

@@ -180,6 +180,29 @@ def test_gate_rejection_end_to_end():
         s.close()
 
 
+def test_gate_warning_is_recorded_but_not_counted_as_a_refusal():
+    assert (
+        ap(
+            "gate", "--reason", "other", "--source", "pytest-watchdog", "--decision", "warned"
+        ).returncode
+        == 0
+    )
+    assert ap("gate", "--reason", "other", "--decision", "bogus").returncode == 0
+    s = ingest_all()
+    try:
+        rows = s.conn.execute("SELECT decision, source FROM gate_event").fetchall()
+        assert {tuple(r) for r in rows} == {
+            ("warned", "pytest-watchdog"),
+            ("rejected", "pytest-guard"),
+        }
+        from agentprof.analysis import correlate as cx
+
+        w = cx.Window("2000-01-01T00:00:00Z", "2100-01-01T00:00:00Z")
+        assert [g["decision"] for g in cx.load_gate_events(s.conn, w)] == ["rejected"]
+    finally:
+        s.close()
+
+
 def test_gate_never_fails_the_caller():
     r = ap(
         "gate", "--reason", "concurrency", env={**os.environ, "AGENTPROF_HOME": "/dev/null/nope"}

@@ -195,7 +195,7 @@ def enrich(conn: sqlite3.Connection, inc: dict) -> dict:
     end_grace = _shift(end, REFUSAL_GRACE_S)
     r = conn.execute(
         "SELECT COUNT(*), SUM(reason = 'memory_pressure') FROM gate_event "
-        "WHERE ts_utc >= ? AND ts_utc <= ?",
+        "WHERE decision = 'rejected' AND ts_utc >= ? AND ts_utc <= ?",
         (start, end_grace),
     ).fetchone()
     inc["refusals_total"] = int(r[0] or 0)

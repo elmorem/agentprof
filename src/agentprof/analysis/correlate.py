@@ -451,7 +451,8 @@ def load_gate_events(conn: sqlite3.Connection, w: Window, lookback_s: float = 0.
     return [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM gate_event WHERE ts_utc >= ? AND ts_utc < ? ORDER BY ts_utc, id",
+            "SELECT * FROM gate_event WHERE decision = 'rejected' AND ts_utc >= ? AND ts_utc < ? "
+            "ORDER BY ts_utc, id",
             (start, w.end_utc),
         )
     ]

@@ -8,7 +8,8 @@ process tree (pytest, its xdist workers and anything they spawn). phys_footprint
 compressed and swapped memory, unlike RSS: a leaking worker can show ~60 MB resident while
 holding ~13 GB.
 
-* At --warn-gb (default 4) a note is left once for the session (no action).
+* At --warn-gb (default 4) a note is left once for the session (no action); agentprof records
+  it as a gate event with decision "warned" (stops are recorded as "rejected").
 * At --max-gb (default 8) the run's processes get SIGTERM, then SIGKILL after --grace seconds, and a note
   explains why. Only processes in that run's tree are signalled - never anything else.
 
@@ -211,7 +212,8 @@ class Watchdog:
         self.warned: set[int] = set()
         self.stopped: set[int] = set()
         self.notes: list[str] = []
-        self.events: list[tuple[int, int]] = []  # (pid, bytes) for each stop
+        # (decision, pid, bytes, limit GB) for agentprof: "rejected" per stop, "warned" per warning
+        self.events: list[tuple[str, int, int, float]] = []
 
     def step(self, kill=os.kill, sleep=time.sleep) -> int:
         """One check; returns the number of runs currently alive."""
@@ -224,7 +226,7 @@ class Watchdog:
             if total >= self.max_b:
                 self.stopped.add(root)
                 self._stop(tree, kill, sleep)
-                self.events.append((root, total))
+                self.events.append(("rejected", root, total, self.max_b / GIB))
                 self.notes.append(
                     f"pytest-watchdog STOPPED your test run (pid {root}, `{short(cmd)}`): its "
                     f"processes grew to {gb(total)} of memory, over this machine's "
@@ -237,6 +239,7 @@ class Watchdog:
                 )
             elif total >= self.warn_b and root not in self.warned:
                 self.warned.add(root)
+                self.events.append(("warned", root, total, self.warn_b / GIB))
                 self.notes.append(
                     f"pytest-watchdog warning: your test run (pid {root}, `{short(cmd)}`) is "
                     f"using {gb(total)} of memory; it will be stopped at {gb(self.max_b)}. If "
@@ -288,9 +291,9 @@ def write_notes(anchor: int, notes: list[str]) -> None:
     notes.clear()
 
 
-def record(events: list[tuple[int, int]], max_gb: float) -> None:
+def record(events: list[tuple[str, int, int, float]]) -> None:
     """Telemetry for agentprof (best effort, never blocks the watchdog)."""
-    for _pid, total in events:
+    for decision, _pid, total, limit_gb in events:
         try:
             subprocess.run(
                 [
@@ -303,7 +306,9 @@ def record(events: list[tuple[int, int]], max_gb: float) -> None:
                     "--running",
                     str(int(total / GIB)),
                     "--limit",
-                    str(int(max_gb)),
+                    str(int(limit_gb)),
+                    "--decision",
+                    decision,
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -346,7 +351,7 @@ def main(args: list[str] | None = None) -> int:
     while alive(a.anchor):
         active = dog.step()
         write_notes(a.anchor, dog.notes)
-        record(dog.events, a.max_gb)
+        record(dog.events)
         if active:
             idle_since = time.monotonic()
         else:

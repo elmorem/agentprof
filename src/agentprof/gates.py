@@ -5,7 +5,7 @@ Called by a limiter that *rejects* instead of queueing (on the target machine:
 
     agentprof gate --reason concurrency --running 8 --limit 8 --session "$session_id"
 
-Writes one ``rejected`` line to a fresh side spool file (the collector ingests it into
+Writes one ``rejected`` line (``--decision warned`` for a warning that refused nothing) to a fresh side spool file (the collector ingests it into
 ``gate_event``). Like the wrapper it never touches SQLite and never fails loudly: a broken
 telemetry path must not change the limiter's behaviour.
 """
@@ -21,6 +21,9 @@ from agentprof.jobs.categories import sanitize_category
 from agentprof.redact import hash_value
 
 REASONS = ("concurrency", "memory_pressure", "workers", "coverage", "other")
+# "rejected": a limiter refused or stopped a command. "warned": it only warned (the pytest
+# watchdog's per-run warning line); never counted as a refusal.
+DECISIONS = ("rejected", "warned")
 # Refusals the agent waits out and retries (they delay the job), as opposed to refusals that
 # require changing the command (-n too high, --cov).
 RETRY_REASONS = ("concurrency", "memory_pressure")
@@ -35,11 +38,12 @@ def record(
     session: str | None = None,
     cwd: str | None = None,
     source: str | None = None,
+    decision: str = "rejected",
 ) -> bool:
     try:
         session = session or os.environ.get("CLAUDE_CODE_SESSION_ID")
         detail = {
-            "decision": "rejected",
+            "decision": decision if decision in DECISIONS else "rejected",
             "reason": reason if reason in REASONS else "other",
             "category": sanitize_category(category),
             "claude_session_hash": hash_value(session) if session else None,
