@@ -161,6 +161,8 @@ backoff_window_min = 15
 
 [runaway]
 spike_gb = 16.0          # a process group reaching this footprint is a runaway
+fast_gb = 8.0            # ... or reaching this one at >= fast_rate_gb_per_min on average
+fast_rate_gb_per_min = 0.75
 leak_age_min = 20        # ... or one tracked this long while >= leak_min_gb and still growing
 leak_min_gb = 4.0
 ```

@@ -105,6 +105,35 @@ def test_slow_pytest_growth_is_a_leak_with_label():
     assert calls == [30], "label resolved once, at flag time"
 
 
+def test_big_fast_short_lived_climb_below_spike_gb_is_a_spike():
+    # The 2026-11-09 grep: ~0.8 GB/min from 1.2 to 13.3 GB, gone after 16 minutes - below
+    # spike_gb (16) and younger than leak_age_min (20), so neither older rule flagged it.
+    tr = RunawayTracker(RunawayConfig())
+    news = []
+    for minute in range(16):
+        gb = 1.2 + minute * 0.8
+        _rows, new = tr.observe(
+            ts(T0 + 60 * minute),
+            T0 + 60 * minute,
+            1,
+            [ProcRec(7, 1, int(T0 * NS), "grep", int(gb * GIB))],
+            set(),
+        )
+        news += new
+    assert len(news) == 1 and news[0]["kind"] == "spike"
+    assert news[0]["flagged_ts"] == ts(T0 + 60 * 9), "flagged on first reaching fast_gb (8 GB)"
+
+
+def test_fast_rule_needs_both_size_and_speed():
+    for step_gb, minutes in [(0.6, 20), (0.9, 8)]:  # 8+ GB but slower; fast but under 8 GB
+        tr = RunawayTracker(RunawayConfig(leak_age_min=1000))
+        news = []
+        for minute in range(minutes):
+            proc = [ProcRec(7, 1, int(T0 * NS), "grep", int((1.2 + minute * step_gb) * GIB))]
+            news += tr.observe(ts(T0 + 60 * minute), T0 + 60 * minute, 1, proc, set())[1]
+        assert news == [], (step_gb, minutes)
+
+
 def test_slow_climb_past_spike_threshold_stays_a_leak():
     tr = RunawayTracker(RunawayConfig())
     rows = []

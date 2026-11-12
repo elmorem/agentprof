@@ -232,8 +232,9 @@ class RunawayTracker:
         *spike*: reached ``spike_gb`` either within ``spike_window_min`` of last being below
         half of it (a process can idle at 2 GB for an hour, then jump to 60 GB in a minute), or
         at an average of at least ``spike_rate_gb_per_min`` since it was first tracked (robust
-        to the partial history the backfill sees). *leak*: reached it more slowly, or has been
-        tracked for ``leak_age_min`` while large and still growing.
+        to the partial history the backfill sees), or reached ``fast_gb`` at an average of at
+        least ``fast_rate_gb_per_min`` (big, fast and short-lived). *leak*: reached spike_gb
+        more slowly, or has been tracked for ``leak_age_min`` while large and still growing.
         """
         c = self.cfg
         tracked_s = epoch_s - g.first_epoch  # time since the group first reached track_min
@@ -245,6 +246,10 @@ class RunawayTracker:
                 or rate >= c.spike_rate_gb_per_min
             )
             return "spike" if fast else "leak"
+        if g.peak_fp >= c.fast_gb * GIB:
+            climb_min = max((g.peak_epoch - g.first_epoch) / 60, 1 / 60)
+            if (g.peak_fp - g.start_fp) / GIB / climb_min >= c.fast_rate_gb_per_min:
+                return "spike"
         if (
             tracked_s >= c.leak_age_min * 60
             and g.last_fp >= c.leak_min_gb * GIB

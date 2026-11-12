@@ -88,6 +88,11 @@ class RunawayConfig:
     spike_gb: float = 16.0  # flagged as soon as a group reaches this size
     spike_window_min: float = 10.0  # from spike_gb/2 to spike_gb within this long -> "spike"
     spike_rate_gb_per_min: float = 1.5  # ... or grew at least this fast on average -> "spike"
+    # Big and climbing fast, but short-lived: a grep grew ~0.8 GB/min to 13 GB and ended at 16
+    # minutes, below spike_gb and before leak_age_min (2026-11-09). At least fast_gb, reached at
+    # an average of at least fast_rate_gb_per_min since first tracked -> "spike".
+    fast_gb: float = 8.0
+    fast_rate_gb_per_min: float = 0.75
     leak_min_gb: float = 4.0  # 'leak': at least this big ...
     leak_age_min: float = 20.0  # ... running at least this long ...
     leak_growth_gb: float = 2.0  # ... and grown this much since first tracked

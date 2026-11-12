@@ -783,7 +783,8 @@ so the RSS threshold hid them. Changes (migration 007):
 2. **Runaway tracker** (`sampler/runaway.py`): groups a root process with same-family
    descendants (pytest + workers = one group), sums footprints, and flags a group that reaches
    `spike_gb` (16) — *spike* if it got there from half that size within `spike_window_min` (10)
-   or at ≥ `spike_rate_gb_per_min` (1.5) on average, else *leak* — or that is tracked
+   or at ≥ `spike_rate_gb_per_min` (1.5) on average, else *leak* — or that reaches `fast_gb`
+   (8) at ≥ `fast_rate_gb_per_min` (0.75) on average (*spike*: big, fast, short-lived) — or that is tracked
    `leak_age_min` (20) while ≥ `leak_min_gb` (4) and grown ≥ `leak_growth_gb` (2). Records pid,
    size history, process count, pytest or not, and the project folder of the owning Claude
    session (last two path components; full path hashed). Observes only.
