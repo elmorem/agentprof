@@ -172,7 +172,10 @@ def _watch_lines(watch: dict) -> list[str]:
     out = []
     for name, w in sorted(watch.items()):
         if not w.get("seen"):
-            out.append(f"  watch: {name} small (warning at {w.get('warn_gb')} GB)")
+            out.append(
+                f"  watch: {name} not seen above {w.get('floor_gb', 0.2)} GB "
+                f"(warning at {w.get('warn_gb')} GB)"
+            )
         elif w.get("over"):
             out.append(
                 f"  watch: {name} {w.get('gb')} GB — OVER its {w.get('warn_gb')} GB warning line "

@@ -165,7 +165,19 @@ fast_gb = 8.0            # ... or reaching this one at >= fast_rate_gb_per_min o
 fast_rate_gb_per_min = 0.75
 leak_age_min = 20        # ... or one tracked this long while >= leak_min_gb and still growing
 leak_min_gb = 4.0
+
+[watch]
+daemons = { fseventsd = 3.0 }  # name -> warning size in GB (replaces the whole map)
+renotify_step_gb = 2.0   # notify again for every further 2 GB of growth
+clear_ratio = 0.8        # the warning clears below 80% of the line
+notify = true            # macOS notification; log + `status` line regardless
 ```
+
+`[watch]` is agentprof's one user-facing side effect: a Notification Center banner (via
+`osascript`) when a watched root daemon passes its line. It never signals or restarts anything;
+the banner's `sudo killall fseventsd` is advice. Lines below `min_rss_mb` never fire, only other
+users' (root) processes are watched, invalid values fall back to the defaults, and a collector
+restart forgets the state (a daemon still over its line warns again).
 
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
 `AGENTPROF_INTERVAL_PROC`, `AGENTPROF_INTERVAL_DOCKER`, `AGENTPROF_DEBUG=1` (print swallowed
@@ -226,7 +238,11 @@ run-up to the next one, the collector records:
 * every stretch at macOS pressure warning or worse, or with CPU averaging ≥ 90 % over 3
   minutes (macOS can say "normal" while the machine is pinned), as a permanent **incident** (kept beyond the
   14-day sample retention) with swap, pytest load, refusals, the largest groups and any runaway
-  present.
+  present;
+* named daemons against a warning line (`[watch]`, default `fseventsd` at 3 GB): a
+  `watch` warning in the collector log, a `watch:` line in `agentprof status`, and a macOS
+  notification. On 2026-11-18 `fseventsd` grew from 1.4 GB to 7.5 GB over 21 hours before the
+  restart; this line would have fired at 01:19 UTC, about 16 hours earlier.
 
 `agentprof incidents` lists them (`--days N`, `--since ISO`, `--json`); reports show them in
 section 6c. Reports then include **"Before each restart"**: the last 15 minutes of the previous boot

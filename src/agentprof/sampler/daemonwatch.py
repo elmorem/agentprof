@@ -4,22 +4,31 @@
 2026-11-18) until apps could no longer be opened and the Mac had to be restarted, while host
 memory still looked healthy. Runaway detection records it as a leak, but nothing surfaced that
 to the user. This watcher compares each watched daemon's size with a configured warning line
-and reports crossings: a collector-log event, an entry in the status file, and (optionally) a
-macOS notification. It observes only; it never signals or restarts anything.
+and returns crossing events; the collector logs them, puts a snapshot in the status file and
+(optionally) posts a macOS notification after the cycle commits. Nothing here has side effects,
+and nothing ever signals or restarts a process.
 
-State is per process identity (pid + start time), so a restarted daemon starts fresh.
+State is per process identity (pid + start time), so a restarted daemon starts fresh. It lives
+in memory only: after a collector restart, a daemon still over its line warns again.
 """
 
 from __future__ import annotations
 
-import subprocess
-from collections.abc import Callable, Iterable
+import copy
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from agentprof.config import WatchConfig
 from agentprof.sampler.procs import ProcRecord
 
 GIB = 1024**3
+
+# Fixed log messages: the report groups collector-log warnings by message, so sizes go in detail.
+MESSAGES = {
+    "warn": "daemon over warning line",
+    "worse": "daemon still growing over warning line",
+    "clear": "daemon back below warning line",
+}
 
 
 @dataclass
@@ -38,38 +47,29 @@ def _gb(n: int) -> float:
     return round(n / GIB, 2)
 
 
-def notify_macos(title: str, message: str) -> None:
-    """Post a Notification Center banner; never blocks the collector cycle."""
-
-    def esc(s: str) -> str:
-        return s.replace("\\", "\\\\").replace('"', '\\"')
-
-    script = f'display notification "{esc(message)}" with title "{esc(title)}"'
-    subprocess.Popen(
-        ["/usr/bin/osascript", "-e", script],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-
-
 class DaemonWatch:
-    def __init__(
-        self, cfg: WatchConfig, notify_fn: Callable[[str, str], None] | None = None
-    ) -> None:
+    def __init__(self, cfg: WatchConfig, floor_mb: float = 200.0) -> None:
+        # config.load() validates these; the guards keep a hand-built config from flapping.
         self.warn = {name: int(gb * GIB) for name, gb in cfg.daemons.items() if gb > 0}
-        self.step = max(1, int(cfg.renotify_step_gb * GIB))
-        self.clear_ratio = cfg.clear_ratio
-        self.notify_fn = (notify_fn or notify_macos) if cfg.notify else None
+        self.step = int(max(cfg.renotify_step_gb, 0.25) * GIB)
+        self.clear_ratio = cfg.clear_ratio if 0 < cfg.clear_ratio < 1 else 0.8
+        self.floor_gb = round(floor_mb / 1024, 2)
         self.state: dict[tuple[int, int], _Watched] = {}
+        self._undo: dict[tuple[int, int], _Watched] | None = None
+
+    def escalate_bytes(self, fraction: float = 0.25) -> dict[str, int]:
+        """Resident size per watched name at which the sampler should also read footprint."""
+        return {name: int(warn * fraction) for name, warn in self.warn.items()}
 
     def observe(self, ts_utc: str, recs: Iterable[ProcRecord]) -> list[dict]:
         """Feed one *successful* system-process sample; returns events to log.
 
         ``recs`` holds only processes above the sampler's storage floor, so a watched daemon
-        missing from it is small or gone: either way, any warning for it clears.
+        missing from it is small or gone: either way, any warning for it clears. Call
+        ``commit()`` once the events are stored, or ``rollback()`` if they were not.
         """
+        if self._undo is None:
+            self._undo = copy.deepcopy(self.state)
         seen: set[tuple[int, int]] = set()
         events: list[dict] = []
         for r in recs:
@@ -97,14 +97,15 @@ class DaemonWatch:
                 if w.over:
                     w.size = 0
                     events.append(self._event("clear", w))
-        if self.notify_fn is not None:
-            for e in events:
-                if e["kind"] != "clear":
-                    try:
-                        self.notify_fn(e["title"], e["message"])
-                    except Exception:
-                        pass  # a missing banner must never cost the sample
         return events
+
+    def commit(self) -> None:
+        self._undo = None
+
+    def rollback(self) -> None:
+        """Forget state changes whose events were never stored, so they are reported again."""
+        if self._undo is not None:
+            self.state, self._undo = self._undo, None
 
     def _event(self, kind: str, w: _Watched) -> dict:
         warn_gb = _gb(w.warn)
@@ -116,14 +117,14 @@ class DaemonWatch:
             message = (
                 f"{w.name} (pid {w.pid}) passed its {warn_gb:.1f} GB warning line"
                 + (" and is still growing" if kind == "worse" else "")
-                + ". If apps start to hang, `sudo killall "
-                + w.name
-                + "` is lighter than a reboot."
+                + f". If apps start to hang, `sudo killall {w.name}` is lighter than a reboot."
             )
         return {
             "kind": kind,
+            "log_message": MESSAGES[kind],
             "name": w.name,
             "pid": w.pid,
+            "ctime_ns": w.ctime_ns,
             "size_u64": w.size,
             "warn_u64": w.warn,
             "since_utc": w.since_utc,
@@ -134,7 +135,8 @@ class DaemonWatch:
     def snapshot(self) -> dict[str, dict]:
         """Per watched name: its largest current process, for the status file."""
         out: dict[str, dict] = {
-            name: {"seen": False, "warn_gb": _gb(warn)} for name, warn in self.warn.items()
+            name: {"seen": False, "warn_gb": _gb(warn), "floor_gb": self.floor_gb}
+            for name, warn in self.warn.items()
         }
         for w in sorted(self.state.values(), key=lambda w: w.size):
             out[w.name] = {

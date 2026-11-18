@@ -108,12 +108,16 @@ class SystemProcessSampler:
         escalate_gb: float = 1.0,
         top_min_interval_s: float = 120.0,
         uid: int | None = None,
+        escalate_names: dict[str, int] | None = None,
         run_ps: Callable[[], str] | None = None,
         start_top: Callable[[], subprocess.Popen] | None = None,
     ) -> None:
         self.interval_ns = int(interval_s * 1e9)
         self.min_store = int(min_store_mb * 1024**2)
         self.escalate = int(escalate_gb * GIB)
+        # Per-name resident sizes that also trigger a footprint read: a watched daemon whose
+        # memory is mostly compressed shows a small RSS but a large footprint.
+        self.escalate_names = escalate_names or {}
         self.top_min_interval_ns = int(top_min_interval_s * 1e9)
         self.uid = os.getuid() if uid is None else uid
         self.run_ps = run_ps or (
@@ -177,7 +181,10 @@ class SystemProcessSampler:
             for pid, v in self.footprints.items()
             if pid in by_pid and by_pid[pid].ctime_ns == v[0]
         }
-        big = any(p.rss >= self.escalate for p in procs)
+        big = any(
+            p.rss >= self.escalate or p.rss >= self.escalate_names.get(p.name, self.escalate)
+            for p in procs
+        )
         if (
             big
             and self.top_proc is None

@@ -822,3 +822,26 @@ nothing. Two blind spots, both fixed (migration 008):
    (pressure | cpu | pressure+cpu), `warning_s` and `max_cpu_avg`. Over the 52-hour pilot this
    adds 9 incidents (26 total) and records the 07:24 UTC episode (4.3 min at 96 %). Stored
    incidents are rebuilt once from samples on upgrade.
+
+### M.9 Daemon warning lines and notifications (2026-11-18)
+
+`fseventsd` grew from 1.4 GB to 7.5 GB over 21 hours until no app could be opened and the Mac
+was restarted; host memory still looked healthy (≈ 35 GB available), and runaway detection had
+recorded the growth as a leak without surfacing it. `sampler/daemonwatch.py` adds fixed
+per-name warning lines (`[watch]`, default `fseventsd = 3.0` GB):
+
+1. After each **successful** system-process sample the watcher compares each watched daemon
+   (per pid + start time) with its line and returns `warn`, `worse` (every further
+   `renotify_step_gb`) or `clear` (below `clear_ratio` of the line, or no longer above the
+   storage floor). A failed `ps` is skipped, not treated as "daemon gone".
+2. The collector logs events as component `watch` with fixed messages (sizes in the detail, so
+   the report's collector-anomaly grouping is not split per size), writes a `watch` snapshot to
+   the status file (`agentprof status`), and rolls the watcher back if the cycle rolls back.
+3. **Deviation from A.4:** after the cycle commits, `warn` and `worse` post a macOS notification
+   (`notify.py`, `osascript` with the text as arguments). This is the first user-facing side
+   effect. It never signals, kills or limits a process; the `sudo killall` hint is advice.
+   `notify = false` turns it off.
+4. A watched name whose resident size passes 25 % of its line also triggers the `top`
+   footprint read, so a mostly compressed daemon is not hidden below `system_escalate_gb`.
+5. State is in memory only: a daemon still over its line warns again after a collector restart.
+   Log details carry `ctime_ns` so this can be deduplicated later if it proves noisy.
