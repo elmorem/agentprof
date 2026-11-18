@@ -162,7 +162,26 @@ def cmd_status(a) -> int:
         f"  db: {st['db_path']} ({st['db_size_mb'] if st['db_size_mb'] is not None else 'not created'} MB)"
     )
     print(f"  spool backlog: {st['spool_backlog_files']} file(s)")
+    for line in _watch_lines(c.get("watch") or {}):
+        print(line)
     return 0
+
+
+def _watch_lines(watch: dict) -> list[str]:
+    """``status`` lines for watched daemons (from the collector's status file)."""
+    out = []
+    for name, w in sorted(watch.items()):
+        if not w.get("seen"):
+            out.append(f"  watch: {name} small (warning at {w.get('warn_gb')} GB)")
+        elif w.get("over"):
+            out.append(
+                f"  watch: {name} {w.get('gb')} GB — OVER its {w.get('warn_gb')} GB warning line "
+                f"since {w.get('since_utc')} (pid {w.get('pid')}); if apps hang, "
+                f"`sudo killall {name}` is lighter than a reboot"
+            )
+        else:
+            out.append(f"  watch: {name} {w.get('gb')} GB (warning at {w.get('warn_gb')} GB)")
+    return out
 
 
 def _pid_alive(pid) -> bool:

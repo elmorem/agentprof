@@ -23,6 +23,7 @@ from agentprof import clock, paths
 from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
+from agentprof.sampler.daemonwatch import DaemonWatch
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
@@ -98,6 +99,7 @@ class Collector:
             min_store_mb=c.interesting.min_rss_mb,
             escalate_gb=c.system_escalate_gb,
         )
+        self.watch = DaemonWatch(cfg.watch)
         self.drift = clock.DriftDetector(interval_s=min(c.host_interval_s, c.proc_interval_s))
         self.next_proc_mono = 0
         self.last_prune_mono = 0
@@ -293,7 +295,23 @@ class Collector:
             )
             return []
         proc_rows.extend(rows)
+        self._watch_daemons(pair.ts_utc, recs)
         return recs
+
+    def _watch_daemons(self, ts_utc: str, recs) -> None:
+        """Warning lines for named daemons; only after a successful system sample."""
+        assert self.store is not None
+        try:
+            for e in self.watch.observe(ts_utc, recs):
+                self.store.log(
+                    "info" if e["kind"] == "clear" else "warn",
+                    "watch",
+                    e["title"],
+                    {k: e[k] for k in ("kind", "name", "pid", "size_u64", "warn_u64", "since_utc")},
+                )
+        except Exception as exc:
+            self.selfmon.fail("watch")
+            self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
 
     def _observe_runaways(self, ts_utc: str, boot_id: int, pst, sys_recs=()) -> None:
         """Runs inside the cycle transaction; a failure never costs the sample."""
@@ -358,6 +376,7 @@ class Collector:
             "self_cpu_percent": cov.get("self_cpu_percent_since_start"),
             "self_rss_u64": cov.get("self_rss_u64"),
             "last_cycle_ms": cov.get("cycle_ms"),
+            "watch": self.watch.snapshot(),
         }
         tmp = paths.status_file().with_suffix(".tmp")
         try:
