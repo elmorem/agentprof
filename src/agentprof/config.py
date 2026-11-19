@@ -104,6 +104,24 @@ class RunawayConfig:
 
 
 @dataclass
+class WatchConfig:
+    """Early-warning lines for named system daemons (see ``sampler/daemonwatch.py``).
+
+    ``daemons`` maps a process name to its warning size in GB; setting it in config.toml
+    replaces the whole map. Crossing the line logs a warning, shows in ``agentprof status`` and,
+    with ``notify``, posts a macOS notification; another notice follows for every further
+    ``renotify_step_gb`` of growth, and the warning clears below ``clear_ratio`` of the line.
+    Only other users' processes (root daemons) above ``collect.interesting.min_rss_mb`` are
+    seen, so a line below that floor never fires. Invalid values fall back to the defaults.
+    """
+
+    daemons: dict[str, float] = field(default_factory=lambda: {"fseventsd": 3.0})
+    renotify_step_gb: float = 2.0
+    clear_ratio: float = 0.8
+    notify: bool = True
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -135,6 +153,7 @@ class Config:
     report: ReportConfig = field(default_factory=ReportConfig)
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     runaway: RunawayConfig = field(default_factory=RunawayConfig)
+    watch: WatchConfig = field(default_factory=WatchConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -201,6 +220,7 @@ def load(path: Path | None = None) -> Config:
             "report",
             "limiter",
             "runaway",
+            "watch",
             "offload",
             "discovery",
         ):
@@ -219,9 +239,33 @@ def load(path: Path | None = None) -> Config:
                 setattr(cfg.collect, attr, max(0.2, float(raw)))
             except ValueError:
                 pass
+    _validate_watch(cfg.watch)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
+
+
+def _is_num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _validate_watch(w: WatchConfig) -> None:
+    """Fail closed to defaults: a typo in [watch] must not stop the collector starting."""
+    default = WatchConfig()
+    if isinstance(w.daemons, dict):
+        w.daemons = {
+            str(k): float(v)
+            for k, v in w.daemons.items()
+            if isinstance(k, str) and _is_num(v) and v > 0
+        }
+    else:
+        w.daemons = default.daemons
+    if not _is_num(w.renotify_step_gb) or w.renotify_step_gb < 0.25:
+        w.renotify_step_gb = default.renotify_step_gb
+    if not _is_num(w.clear_ratio) or not 0 < w.clear_ratio < 1:
+        w.clear_ratio = default.clear_ratio
+    if not isinstance(w.notify, bool):
+        w.notify = default.notify
 
 
 DEFAULT_TOML = """\
@@ -274,6 +318,13 @@ leak_growth_gb = 2.0         #   and grown this much since first tracked
 incident_merge_gap_s = 120   # pressure stretches closer than this form one incident
 incident_cpu_percent = 90    # an incident also starts when CPU averages this much ...
 incident_cpu_window_s = 180  #   ... over this many seconds
+
+[watch]
+# Early warning for system daemons that grow until apps cannot open (fseventsd, 2026-11-18).
+daemons = { fseventsd = 3.0 }  # name -> warning size in GB (replaces the whole map)
+renotify_step_gb = 2.0       # warn again for every further 2 GB of growth
+clear_ratio = 0.8            # the warning clears below 80% of the line
+notify = true                # macOS notification on each warning (log + status regardless)
 
 [outcome]
 infra_exit_codes = [126, 127]

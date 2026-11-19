@@ -23,6 +23,8 @@ from agentprof import clock, paths
 from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
+from agentprof.notify import notify_macos
+from agentprof.sampler.daemonwatch import DaemonWatch
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
@@ -93,10 +95,14 @@ class Collector:
         )
         self.selfmon = SelfMonitor()
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
+        self.watch = DaemonWatch(cfg.watch, floor_mb=c.interesting.min_rss_mb)
+        self.notify_fn = notify_macos if cfg.watch.notify else None
+        self.pending_notes: list[tuple[str, str]] = []
         self.sysprocs = SystemProcessSampler(
             interval_s=c.system_interval_s,
             min_store_mb=c.interesting.min_rss_mb,
             escalate_gb=c.system_escalate_gb,
+            escalate_names=self.watch.escalate_bytes(),
         )
         self.drift = clock.DriftDetector(interval_s=min(c.host_interval_s, c.proc_interval_s))
         self.next_proc_mono = 0
@@ -261,8 +267,12 @@ class Collector:
             )
             store.insert_coverage(cov)
             store.commit()
+            self.watch.commit()
+            self._send_notes()
         except Exception as exc:
             store.rollback()
+            self.watch.rollback()
+            self.pending_notes.clear()
             self.selfmon.fail("cycle")
             try:
                 store.log("error", "service", "cycle failed", {"error": repr(exc)[:300]})
@@ -281,6 +291,7 @@ class Collector:
         """Other users' processes (root daemons) when due; rows are appended to proc_rows."""
         if not self.sysprocs.due(pair.mono_ns):
             return []
+        failures_before = self.sysprocs.failures
         try:
             rows, recs = self.sysprocs.sample(
                 pair.ts_utc, pair.mono_ns, clock.parse_utc(pair.ts_utc), host_id, boot_id
@@ -293,7 +304,49 @@ class Collector:
             )
             return []
         proc_rows.extend(rows)
+        # The sampler returns nothing (rather than raising) when ps fails; an empty sample then
+        # would look like every watched daemon vanished and clear its warning.
+        if self.sysprocs.failures == failures_before:
+            self._watch_daemons(pair.ts_utc, recs)
         return recs
+
+    def _watch_daemons(self, ts_utc: str, recs) -> None:
+        """Warning lines for named daemons; runs inside the cycle transaction."""
+        assert self.store is not None
+        try:
+            for e in self.watch.observe(ts_utc, recs):
+                self.store.log(
+                    "info" if e["kind"] == "clear" else "warn",
+                    "watch",
+                    e["log_message"],
+                    {
+                        k: e[k]
+                        for k in (
+                            "kind",
+                            "name",
+                            "pid",
+                            "ctime_ns",
+                            "size_u64",
+                            "warn_u64",
+                            "since_utc",
+                        )
+                    },
+                )
+                if e["kind"] != "clear" and self.notify_fn is not None:
+                    self.pending_notes.append((e["title"], e["message"]))
+        except Exception as exc:
+            self.selfmon.fail("watch")
+            self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
+
+    def _send_notes(self) -> None:
+        """Banners go out only after the events they announce are committed."""
+        notes, self.pending_notes = self.pending_notes, []
+        for title, message in notes:
+            try:
+                assert self.notify_fn is not None
+                self.notify_fn(title, message)
+            except Exception:
+                self.selfmon.fail("notify")
 
     def _observe_runaways(self, ts_utc: str, boot_id: int, pst, sys_recs=()) -> None:
         """Runs inside the cycle transaction; a failure never costs the sample."""
@@ -358,6 +411,7 @@ class Collector:
             "self_cpu_percent": cov.get("self_cpu_percent_since_start"),
             "self_rss_u64": cov.get("self_rss_u64"),
             "last_cycle_ms": cov.get("cycle_ms"),
+            "watch": self.watch.snapshot(),
         }
         tmp = paths.status_file().with_suffix(".tmp")
         try:
