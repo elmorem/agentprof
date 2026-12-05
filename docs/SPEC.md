@@ -845,3 +845,40 @@ per-name warning lines (`[watch]`, default `fseventsd = 3.0` GB):
    footprint read, so a mostly compressed daemon is not hidden below `system_escalate_gb`.
 5. State is in memory only: a daemon still over its line warns again after a collector restart.
    Log details carry `ctime_ns` so this can be deduplicated later if it proves noisy.
+
+### M.10 Disk free-space lines and cleanup (2026-12-04)
+
+The data volume reached 98 % full (under 7 GB free): Docker's VM stopped, swap could not grow
+and a backup stalled, while memory looked healthy and nothing warned. Freeing about 270 GB took
+removing 176 git worktrees by hand plus tool caches. `sampler/diskwatch.py` and `cleanup.py`
+add free-space lines (`[disk]`, defaults 100 / 50 / 20 GB):
+
+1. Every `interval_s` (60 s) the collector reads free space (`statvfs`, as `df` reports it) and
+   the watcher moves between `ok`, `warn`, `clean` and `urgent`, stepping back only once free
+   space is `clear_margin_gb` above a line. Events are logged as component `disk`; a worse
+   level notifies; the status file carries a `disk` snapshot. A failed read is logged on the
+   1st, 10th, 100th … failure and never costs the cycle.
+2. **Deviation from A.4 (second one, after M.9):** below `clean_gb` the collector starts
+   `agentprof cleanup --auto` as a detached child under `/usr/bin/nice -n 10`. That child
+   clears tool caches that rebuild themselves, using each tool's own cleanup command where one
+   exists (`brew cleanup -s`, `npm cache clean --force`, `dotnet nuget locals all --clear`,
+   `uv cache prune`, VS Code's `CachedExtensionVSIXs`, `docker builder prune -af`,
+   `docker image prune -af`). Each step is skipped while its tool is busy (checked with `ps`
+   right before the step) and has a timeout. Never touched: Docker volumes, npm's `_npx`.
+   `auto_clean = false` keeps warnings and turns all deletion off.
+3. Worktrees under `worktree_roots` are never removed automatically. Below `urgent_gb` the run
+   only counts candidates and says so in its banner; `agentprof cleanup --worktrees` lists them,
+   asks, re-checks each one immediately before `git worktree remove` (no `--force`). A
+   candidate must be clean (including untracked files), hold no ignored files except
+   rebuildable ones, have every commit on a remote, show no activity (commit, checkout, index)
+   for `worktree_min_age_days`, be unlocked, not be any process's cwd or a Claude Code
+   session's folder (`session_dirs`), and not be on the keep list. A check that cannot be made
+   keeps the worktree.
+4. The collector stays the single DB writer and never imports `cleanup.py` (an invariant test
+   pins this; it uses `cleanup_ipc.py`). Runs report through `cleanup-inbox/<run id>.json`,
+   never overlap (`cleanup.lock`), and are at least `cooldown_h` apart (`cleanup-state.json`,
+   plus an in-memory floor when the state file cannot be written) unless the level got worse.
+   "Starting" is logged inside the cycle transaction; the launch happens after commit. A run
+   that ends without a summary is logged once. The child posts its own banner (it has no DB).
+5. "Freed" is the change in volume free space while a step ran: approximate, since other
+   processes write meanwhile and APFS snapshots can hold deleted blocks until thinned.

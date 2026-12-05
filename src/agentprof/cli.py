@@ -169,23 +169,6 @@ def cmd_status(a) -> int:
     return 0
 
 
-def _disk_line(d: dict) -> str:
-    """``status`` line for free disk space (from the collector's status file)."""
-    lines = f"warn <{d.get('warn_gb'):g}, clean <{d.get('clean_gb'):g}, urgent <{d.get('urgent_gb'):g} GB"
-    if "free_gb" not in d:
-        return f"  disk: not read yet ({lines})"
-    level = d.get("level", "ok")
-    head = f"  disk: {d['free_gb']:g} GB free of {d.get('total_gb', 0):g} GB"
-    if level == "ok":
-        return f"{head} ({lines})"
-    action = {
-        "warn": "warning",
-        "clean": "cache cleanup" + ("" if d.get("auto_clean") else " needed (auto off)"),
-        "urgent": "URGENT — run `agentprof cleanup --worktrees` to review old worktrees",
-    }[level]
-    return f"{head} — {level.upper()} since {d.get('since_utc')}: {action} ({lines})"
-
-
 def _watch_lines(watch: dict) -> list[str]:
     """``status`` lines for watched daemons (from the collector's status file)."""
     out = []
@@ -204,6 +187,31 @@ def _watch_lines(watch: dict) -> list[str]:
         else:
             out.append(f"  watch: {name} {w.get('gb')} GB (warning at {w.get('warn_gb')} GB)")
     return out
+
+
+def _disk_line(d: dict) -> str:
+    """``status`` line for free disk space (from the collector's status file)."""
+    lines = (
+        f"warn <{d.get('warn_gb', 0):g}, clean <{d.get('clean_gb', 0):g}, "
+        f"urgent <{d.get('urgent_gb', 0):g} GB"
+    )
+    if "free_gb" not in d:
+        return f"  disk: not read yet ({lines})"
+    level = d.get("level", "ok")
+    head = f"  disk: {d['free_gb']:g} GB free of {d.get('total_gb', 0):g} GB"
+    run = d.get("cleanup") or {}
+    note = " · cleanup running" if run.get("running") else ""
+    if level == "ok":
+        return f"{head} ({lines}){note}"
+    if level == "warn":
+        action = "low"
+    elif not d.get("auto_clean"):
+        action = "run `agentprof cleanup` (automatic cleanup is off)"
+    else:
+        action = "caches cleared automatically"
+    if level == "urgent" and d.get("worktrees_configured"):
+        action += "; review old worktrees with `agentprof cleanup --worktrees`"
+    return f"{head} — {level.upper()} since {d.get('since_utc')}: {action} ({lines}){note}"
 
 
 def _pid_alive(pid) -> bool:
@@ -390,7 +398,7 @@ def cmd_prune(a) -> int:
 def cmd_cleanup(a) -> int:
     import json
 
-    from agentprof import cleanup, config
+    from agentprof import cleanup, cleanup_ipc, clock, config
     from agentprof.notify import notify_macos
     from agentprof.sampler.diskwatch import GIB, read_disk
 
@@ -400,10 +408,10 @@ def cmd_cleanup(a) -> int:
         return f"{n / GIB:.1f} GB"
 
     try:
-        with cleanup.CleanupLock():
+        with cleanup_ipc.CleanupLock():
             if a.auto:
                 summary = cleanup.run_auto(
-                    cfg, a.level, notify=notify_macos if cfg.notify else None
+                    cfg, a.level, run_id=a.run_id, notify=notify_macos if cfg.notify else None
                 )
                 print(json.dumps(summary))
                 return 0
@@ -415,16 +423,21 @@ def cmd_cleanup(a) -> int:
                 print(json.dumps([r.as_dict() for r in results], indent=2))
                 return 0
             for r in results:
-                extra = f" — freed {gb(r.freed_u64)}" if r.status == "done" else ""
+                extra = f" — freed about {gb(r.freed_u64)}" if r.status == "done" else ""
                 detail = f" ({r.detail})" if r.detail else ""
                 print(f"  {r.status:<16} {r.label}{extra}{detail}")
             if not a.dry_run:
                 total = sum(r.freed_u64 for r in results)
-                print(f"freed {gb(total)}; free now {gb(read_disk(cfg.path).free_u64)}")
+                print(f"freed about {gb(total)}; free now {gb(read_disk(cfg.path).free_u64)}")
             if cfg.worktree_roots:
                 print("old worktrees: `agentprof cleanup --worktrees --dry-run` lists them")
             return 0
-    except cleanup.Locked as exc:
+    except cleanup_ipc.Locked as exc:
+        if a.auto and a.run_id:  # tell the collector, which is waiting for this run's summary
+            cleanup_ipc.write_inbox(
+                {"id": a.run_id, "level": a.level, "started_utc": clock.utc_now(),
+                 "error": "another cleanup was running"}
+            )  # fmt: skip
         print(f"agentprof: {exc}")
         return 1
 
@@ -445,7 +458,8 @@ def _cleanup_worktrees(cfg, a, gb) -> int:
     held: dict[str, int] = {}
     for w in found:
         for r in w.reasons:
-            key = "unpushed commits" if r.endswith("unpushed commit(s)") else r
+            key = r.split(":")[0] if r.startswith("ignored files") else r
+            key = "unpushed commits" if key.endswith("unpushed commit(s)") else key
             held[key] = held.get(key, 0) + 1
     print(f"{len(found)} worktree(s) under {', '.join(cfg.worktree_roots)}")
     if held:
@@ -456,8 +470,12 @@ def _cleanup_worktrees(cfg, a, gb) -> int:
     print(f"{len(cands)} can be removed ({gb(sum(w.size_u64 for w in cands))}):")
     for w in sorted(cands, key=lambda w: -w.size_u64):
         print(
-            f"  {w.name:<40} {gb(w.size_u64):>9}  last commit {w.last_commit_utc[:10]}  {w.branch}"
+            f"  {w.name:<40} {gb(w.size_u64):>9}  last activity {w.last_activity_utc[:10]}  {w.branch}"
         )
+    print(
+        "  (in use = a process or Claude Code session working there; an editor window or a "
+        "Docker bind mount is not detected)"
+    )
     if a.dry_run:
         return 0
     if not a.yes:
@@ -470,7 +488,7 @@ def _cleanup_worktrees(cfg, a, gb) -> int:
         if answer.strip().lower() not in ("y", "yes"):
             print("nothing removed.")
             return 0
-    results = cleanup.remove_worktrees(cfg, [w.name for w in cands])
+    results = cleanup.remove_worktrees(cfg, [w.path for w in cands])
     removed = [r for r in results if r["status"] == "removed"]
     for r in results:
         if r["status"] != "removed":
@@ -615,6 +633,7 @@ def build_parser():
         "--auto", action="store_true", help=argparse.SUPPRESS
     )  # started by the collector
     s.add_argument("--level", choices=["clean", "urgent"], default="clean", help=argparse.SUPPRESS)
+    s.add_argument("--run-id", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_cleanup)
 
     s = sub.add_parser(

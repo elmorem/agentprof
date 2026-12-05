@@ -18,8 +18,9 @@ import os
 import signal
 import time
 from pathlib import Path
+from typing import NamedTuple
 
-from agentprof import cleanup, clock, paths
+from agentprof import cleanup_ipc, clock, paths
 from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
@@ -37,6 +38,12 @@ from agentprof.store import Store, open_or_recover
 CRASH_WINDOW_S = 600
 CRASH_LIMIT = 5
 INCIDENT_EVERY_CYCLES = 60  # store closed pressure incidents about every 5 minutes
+
+
+class Note(NamedTuple):
+    title: str
+    message: str
+    send: object  # (title, message) -> None
 
 
 class AlreadyRunning(RuntimeError):
@@ -98,15 +105,19 @@ class Collector:
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
         self.watch = DaemonWatch(cfg.watch, floor_mb=c.interesting.min_rss_mb)
         self.notify_fn = notify_macos if cfg.watch.notify else None
-        # (title, message) for the daemon-watch notifier, or (title, message, notifier).
-        self.pending_notes: list[tuple] = []
+        self.pending_notes: list[Note] = []
         self.disk = DiskWatch(cfg.disk)
         self.disk_notify_fn = notify_macos if cfg.disk.notify else None
         self.disk_reader = read_disk
-        self.launch_cleanup = cleanup.launch_auto
+        self.launch_cleanup = cleanup_ipc.launch_auto
         self.next_disk_mono = 0
-        self._pending_cleanup: str | None = None
-        self._inbox_done: list[Path] = []
+        self.disk_read_failures = 0
+        self._pending_cleanup: tuple[str, str] | None = None  # (level, run id) to launch
+        self._pending_state: dict | None = None  # cleanup-state.json to write after commit
+        self._inbox_done: list[tuple[Path, bool]] = []  # (file, unreadable) to remove
+        self._deferred_logs: list[tuple[str, str, dict]] = []  # logged in the next transaction
+        self._last_launch: tuple[float, str] | None = None  # in-memory floor (mono s, level)
+        self.cleanup_status: dict = {}
         self.sysprocs = SystemProcessSampler(
             interval_s=c.system_interval_s,
             min_store_mb=c.interesting.min_rss_mb,
@@ -279,6 +290,7 @@ class Collector:
             store.commit()
             self.watch.commit()
             self.disk.commit()
+            self._deferred_logs.clear()
             self._send_notes()
             self._after_disk_commit()
         except Exception as exc:
@@ -287,6 +299,7 @@ class Collector:
             self.disk.rollback()
             self.pending_notes.clear()
             self._pending_cleanup = None
+            self._pending_state = None
             self._inbox_done.clear()
             self.selfmon.fail("cycle")
             try:
@@ -348,83 +361,155 @@ class Collector:
                     },
                 )
                 if e["kind"] != "clear" and self.notify_fn is not None:
-                    self.pending_notes.append((e["title"], e["message"]))
+                    self.pending_notes.append(Note(e["title"], e["message"], self.notify_fn))
         except Exception as exc:
             self.selfmon.fail("watch")
             self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
 
     def _watch_disk(self, pair) -> None:
-        """Free-space lines and cleanup results; runs inside the cycle transaction."""
+        """Free-space lines, cleanup results and the launch decision; runs inside the cycle
+        transaction. Results and the reading are guarded separately, so a bad summary file can
+        never stop the disk from being watched."""
+        assert self.store is not None
+        for level, msg, detail in self._deferred_logs:
+            self.store.log(level, "disk", msg, detail)
         if not self.cfg.disk.enabled or pair.mono_ns < self.next_disk_mono:
             return
         self.next_disk_mono = pair.mono_ns + int(self.cfg.disk.interval_s * 1e9)
-        assert self.store is not None
+        state = cleanup_ipc.load_state()
         try:
-            for f, summary in cleanup.read_inbox():
-                self.store.log("info", "disk", "cleanup finished", _cleanup_detail(summary))
-                self._inbox_done.append(f)
+            self._log_cleanup_results(state)
+        except Exception as exc:
+            self.selfmon.fail("disk")
+            self.store.log("error", "disk", "cleanup results failed", {"error": repr(exc)[:200]})
+        try:
             reading = self.disk_reader(self.cfg.disk.path)
-            for e in self.disk.observe(pair.ts_utc, reading):
+        except Exception as exc:
+            self.selfmon.fail("disk")
+            self.disk_read_failures += 1
+            if self.disk_read_failures in (1, 10, 100, 1000):
                 self.store.log(
-                    "info" if e["kind"] == "clear" else "warn",
+                    "error",
                     "disk",
-                    e["log_message"],
-                    {
-                        k: e[k]
-                        for k in (
-                            "kind",
-                            "from_level",
-                            "level",
-                            "free_u64",
-                            "total_u64",
-                            "line_u64",
-                        )
-                    },
-                )
-                if e["kind"] == "worse" and self.disk_notify_fn is not None:
-                    self.pending_notes.append((e["title"], e["message"], self.disk_notify_fn))
-            level = self.disk.level
-            if level in ("clean", "urgent") and cleanup.should_launch(
-                self.cfg.disk, level, cleanup.load_state(), time.time()
-            ):
-                self._pending_cleanup = level
+                    "disk read failed",
+                    {"path": self.cfg.disk.path, "count": self.disk_read_failures,
+                     "error": repr(exc)[:200]},
+                )  # fmt: skip
+            return
+        self.disk_read_failures = 0
+        try:
+            self._observe_disk(pair, reading, state)
         except Exception as exc:
             self.selfmon.fail("disk")
             self.store.log("error", "disk", "disk watch failed", {"error": repr(exc)[:200]})
 
+    def _log_cleanup_results(self, state: dict) -> None:
+        assert self.store is not None
+        cleanup_ipc.tidy_inbox()
+        seen_ids = set()
+        for f, summary in cleanup_ipc.read_inbox():
+            if summary is None:
+                self.store.log("warn", "disk", "unreadable cleanup summary", {"file": f.name})
+                self._inbox_done.append((f, True))
+                continue
+            seen_ids.add(summary.get("id"))
+            self.store.log(
+                "warn" if summary.get("error") else "info",
+                "disk",
+                "cleanup finished",
+                _cleanup_detail(summary),
+            )
+            self._inbox_done.append((f, False))
+        run_id = state.get("run_id")
+        if not run_id or state.get("reported"):
+            return
+        if run_id in seen_ids:
+            self._pending_state = {**state, "reported": True}
+            return
+        started = state.get("last_start_epoch")
+        if (
+            isinstance(started, (int, float))
+            and time.time() - started > 120
+            and not cleanup_ipc.cleanup_running()
+        ):
+            self.store.log("warn", "disk", "cleanup ended without summary", {"id": run_id})
+            self._pending_state = {**state, "reported": True}
+
+    def _observe_disk(self, pair, reading, state: dict) -> None:
+        assert self.store is not None
+        for e in self.disk.observe(pair.ts_utc, reading):
+            self.store.log(
+                "info" if e["kind"] == "clear" else "warn",
+                "disk",
+                e["log_message"],
+                {k: e[k] for k in ("kind", "from_level", "level", "free_u64", "total_u64",
+                                   "line_u64")},
+            )  # fmt: skip
+            if e["kind"] == "worse" and self.disk_notify_fn is not None:
+                self.pending_notes.append(Note(e["title"], e["message"], self.disk_notify_fn))
+            if e["kind"] == "clear":
+                # A fresh drop later should clean at once, not wait out an old cooldown.
+                self._last_launch = None
+                if state.get("last_level"):
+                    base = self._pending_state or state
+                    self._pending_state = {**base, "last_level": None, "last_start_epoch": None}
+        level = self.disk.level
+        running = cleanup_ipc.cleanup_running()
+        self.cleanup_status = {
+            "running": running,
+            "last_start_epoch": state.get("last_start_epoch"),
+            "last_level": state.get("last_level"),
+        }
+        if level not in ("clean", "urgent") or running:
+            return
+        if not cleanup_ipc.should_launch(self.cfg.disk, level, state, time.time()):
+            return
+        if self._last_launch is not None:  # the state file may not be writable (full disk)
+            mono_s, last_level = self._last_launch
+            worse = cleanup_ipc.LEVELS.index(level) > cleanup_ipc.LEVELS.index(last_level)
+            if not worse and clock.mono_now() / 1e9 - mono_s < self.cfg.disk.cooldown_h * 3600:
+                return
+        run_id = cleanup_ipc.new_run_id()
+        self.store.log("info", "disk", "cleanup starting", {"level": level, "id": run_id})
+        self._pending_cleanup = (level, run_id)
+
     def _after_disk_commit(self) -> None:
-        """Side effects of a committed disk check: drop logged summaries, start a cleanup."""
+        """Side effects of a committed disk check: remove logged summaries, save state, start
+        a cleanup. Failures here are logged in the next transaction."""
         done, self._inbox_done = self._inbox_done, []
-        for f in done:
+        for f, bad in done:
             try:
-                f.unlink()
+                if bad:
+                    f.replace(f.with_suffix(".bad"))
+                else:
+                    f.unlink()
             except OSError:
                 pass
-        level, self._pending_cleanup = self._pending_cleanup, None
-        if level is None or cleanup.cleanup_running():
+        state, self._pending_state = self._pending_state, None
+        pending, self._pending_cleanup = self._pending_cleanup, None
+        if pending is not None:
+            level, run_id = pending
+            state = {"last_start_epoch": time.time(), "last_level": level, "run_id": run_id,
+                     "reported": False}  # fmt: skip
+        if state is not None:
+            cleanup_ipc.save_state(state)  # before launching: a crash must not launch twice
+        if pending is None:
             return
+        self._last_launch = (clock.mono_now() / 1e9, level)
         try:
-            self.launch_cleanup(level)
-            cleanup.save_state({"last_start_epoch": time.time(), "last_level": level})
-            assert self.store is not None
-            self.store.log("info", "disk", "cleanup started", {"level": level})
+            self.launch_cleanup(level, run_id)
         except Exception as exc:
             self.selfmon.fail("cleanup")
-            try:
-                assert self.store is not None
-                self.store.log("error", "disk", "cleanup launch failed", {"error": repr(exc)[:200]})
-            except Exception:
-                pass
+            self._deferred_logs.append(
+                ("error", "cleanup launch failed", {"id": run_id, "error": repr(exc)[:200]})
+            )
 
     def _send_notes(self) -> None:
         """Banners go out only after the events they announce are committed."""
         notes, self.pending_notes = self.pending_notes, []
         for note in notes:
-            title, message = note[0], note[1]
-            fn = note[2] if len(note) > 2 else self.notify_fn
             try:
-                assert fn is not None
-                fn(title, message)
+                note.send(note.title, note.message)  # type: ignore[operator]
             except Exception:
                 self.selfmon.fail("notify")
 
@@ -492,7 +577,15 @@ class Collector:
             "self_rss_u64": cov.get("self_rss_u64"),
             "last_cycle_ms": cov.get("cycle_ms"),
             "watch": self.watch.snapshot(),
-            "disk": self.disk.snapshot() if self.cfg.disk.enabled else None,
+            "disk": (
+                {
+                    **self.disk.snapshot(),
+                    "worktrees_configured": bool(self.cfg.disk.worktree_roots),
+                    "cleanup": self.cleanup_status,
+                }
+                if self.cfg.disk.enabled
+                else None
+            ),
         }
         tmp = paths.status_file().with_suffix(".tmp")
         try:
@@ -503,7 +596,10 @@ class Collector:
 
 
 def _cleanup_detail(summary: dict) -> dict:
-    """The parts of a cleanup summary worth keeping in the log."""
+    """The parts of a cleanup summary worth keeping in the log; tolerant of odd content."""
+    steps = summary.get("steps")
+    steps = steps if isinstance(steps, list) else []
+    cands = summary.get("worktree_candidates")
     return {
         "id": summary.get("id"),
         "level": summary.get("level"),
@@ -511,8 +607,8 @@ def _cleanup_detail(summary: dict) -> dict:
         "finished_utc": summary.get("finished_utc"),
         "freed_u64": summary.get("freed_u64"),
         "free_after_u64": summary.get("free_after_u64"),
-        "steps": {s.get("name"): s.get("status") for s in summary.get("steps") or []},
-        "worktree_candidates": len(summary.get("worktree_candidates") or []),
+        "steps": {s.get("name"): s.get("status") for s in steps if isinstance(s, dict)},
+        "worktree_candidates": len(cands) if isinstance(cands, list) else 0,
         "error": summary.get("error"),
     }
 

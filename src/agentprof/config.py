@@ -147,6 +147,9 @@ class DiskConfig:
     notify: bool = True
     worktree_roots: list[str] = field(default_factory=list)
     worktree_min_age_days: float = 7.0
+    # Folders whose *.json files carry a "cwd" key for a live agent session (Claude Code's
+    # session files); a worktree a session was started in counts as in use.
+    session_dirs: list[str] = field(default_factory=lambda: ["~/.claude/sessions"])
 
 
 @dataclass
@@ -319,6 +322,9 @@ def _validate_disk(d: DiskConfig) -> None:
     if not isinstance(d.worktree_roots, list):
         d.worktree_roots = []
     d.worktree_roots = [r for r in d.worktree_roots if isinstance(r, str) and r]
+    if not isinstance(d.session_dirs, list):
+        d.session_dirs = default.session_dirs
+    d.session_dirs = [r for r in d.session_dirs if isinstance(r, str) and r]
 
 
 DEFAULT_TOML = """\
@@ -389,8 +395,9 @@ clear_margin_gb = 5.0        # a level clears this far above its line
 auto_clean = true            # false: warn only, never clean
 cooldown_h = 6.0             # at most one automatic cleanup per 6 h (a worse level skips this)
 notify = true
-worktree_roots = []          # e.g. ["~/_code/duxre"]: folders whose git worktrees may be listed
-worktree_min_age_days = 7.0  # only worktrees with no commit for this long
+worktree_roots = []          # e.g. ["~/code/myrepo"]: folders whose git worktrees may be listed
+worktree_min_age_days = 7.0  # only worktrees with no activity (commit, checkout) for this long
+session_dirs = ["~/.claude/sessions"]  # session files with a "cwd": that folder counts as in use
 
 [outcome]
 infra_exit_codes = [126, 127]

@@ -1,12 +1,14 @@
 # agentprof
 
-Read-only local profiling toolkit for one Apple-Silicon Mac running many concurrent Claude
+Local profiling toolkit for one Apple-Silicon Mac running many concurrent Claude
 Code sessions. It samples host, process and Docker metrics, records the lifecycle of wrapped
 jobs (pytest runs, builds), and writes Markdown reports that support — or fail to support —
 a second-host decision.
 
-**It observes; it never acts.** No scheduler, no remote execution, no process killing, no
-resource-limit changes, no root, no network. The full specification is in
+**It observes; it never acts on processes.** No scheduler, no remote execution, no process
+killing, no resource-limit changes, no root, no network. Its one cleanup duty: when the disk
+runs low it clears tool caches that rebuild themselves, and it lists (never removes on its own)
+old git worktrees; see `[disk]` below. The full specification is in
 [`docs/SPEC.md`](docs/SPEC.md); implementation notes and deviations are at its end (§M).
 
 ## Install
@@ -181,7 +183,8 @@ urgent_gb = 20.0         # under this: that run also lists removable worktrees a
 clear_margin_gb = 5.0    # a level clears this far above its line
 auto_clean = true        # false: warn only
 cooldown_h = 6.0         # at most one automatic run per 6 h (a worse level skips the wait)
-worktree_roots = []      # e.g. ["~/_code/duxre"]
+worktree_roots = []      # e.g. ["~/code/myrepo"]
+session_dirs = ["~/.claude/sessions"]  # session files with a "cwd": that folder is in use
 worktree_min_age_days = 7.0
 ```
 
@@ -208,7 +211,17 @@ that come back by themselves:
   A worktree qualifies only if it is clean, every commit is on a remote, it has had no commit
   for `worktree_min_age_days`, no process (or Claude Code session) is working in it, and its
   name is not in `worktree-keep.txt` in the agentprof home (or `.worktree-keep` in the root).
-  Branches and commits stay in the main repository.
+  Ignored files other than rebuildable ones (`node_modules`, `.venv`, `bin`/`obj` …) keep a
+  worktree too: `git worktree remove` would delete a `.env` or local database without asking.
+  "In use" means a process working directory or a Claude Code session folder; an editor window
+  or a Docker bind mount on a worktree is not detected, which is why removal always asks.
+  Branches and commits stay in the main repository. With squash merges and pruned remote
+  branches, merged worktrees count as "unpushed" and are kept (safe, but fewer candidates).
+
+"Freed" figures are approximate (the change in free space while a step ran); local Time
+Machine snapshots can hold deleted space until macOS thins them. `docker image prune -af` also
+removes locally built or `docker load`ed images that no container uses; they come back by
+rebuilding, not by pulling.
 
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
 `AGENTPROF_INTERVAL_PROC`, `AGENTPROF_INTERVAL_DOCKER`, `AGENTPROF_DEBUG=1` (print swallowed

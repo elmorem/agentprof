@@ -118,14 +118,15 @@ class DiskWatch:
         elif new == "clean":
             title = f"Disk space low: {free:.0f} GB free"
             message = f"Under the {self.cfg.clean_gb:.0f} GB line." + (
-                " Clearing caches that rebuild themselves."
+                " Caches that rebuild themselves are cleared automatically."
                 if self.cfg.auto_clean
                 else " Run `agentprof cleanup` to clear caches."
             )
         else:
             title = f"Disk almost full: {free:.0f} GB free"
             message = f"Under the {self.cfg.urgent_gb:.0f} GB line." + (
-                " Clearing caches and listing worktrees that could go."
+                " Caches are cleared automatically; `agentprof cleanup --worktrees` lists old"
+                " worktrees."
                 if self.cfg.auto_clean
                 else " Run `agentprof cleanup` now."
             )
