@@ -164,7 +164,26 @@ def cmd_status(a) -> int:
     print(f"  spool backlog: {st['spool_backlog_files']} file(s)")
     for line in _watch_lines(c.get("watch") or {}):
         print(line)
+    if c.get("disk"):
+        print(_disk_line(c["disk"]))
     return 0
+
+
+def _disk_line(d: dict) -> str:
+    """``status`` line for free disk space (from the collector's status file)."""
+    lines = f"warn <{d.get('warn_gb'):g}, clean <{d.get('clean_gb'):g}, urgent <{d.get('urgent_gb'):g} GB"
+    if "free_gb" not in d:
+        return f"  disk: not read yet ({lines})"
+    level = d.get("level", "ok")
+    head = f"  disk: {d['free_gb']:g} GB free of {d.get('total_gb', 0):g} GB"
+    if level == "ok":
+        return f"{head} ({lines})"
+    action = {
+        "warn": "warning",
+        "clean": "cache cleanup" + ("" if d.get("auto_clean") else " needed (auto off)"),
+        "urgent": "URGENT — run `agentprof cleanup --worktrees` to review old worktrees",
+    }[level]
+    return f"{head} — {level.upper()} since {d.get('since_utc')}: {action} ({lines})"
 
 
 def _watch_lines(watch: dict) -> list[str]:
@@ -368,6 +387,98 @@ def cmd_prune(a) -> int:
         os.close(fd)
 
 
+def cmd_cleanup(a) -> int:
+    import json
+
+    from agentprof import cleanup, config
+    from agentprof.notify import notify_macos
+    from agentprof.sampler.diskwatch import GIB, read_disk
+
+    cfg = config.load().disk
+
+    def gb(n: int) -> str:
+        return f"{n / GIB:.1f} GB"
+
+    try:
+        with cleanup.CleanupLock():
+            if a.auto:
+                summary = cleanup.run_auto(
+                    cfg, a.level, notify=notify_macos if cfg.notify else None
+                )
+                print(json.dumps(summary))
+                return 0
+            if a.worktrees:
+                return _cleanup_worktrees(cfg, a, gb)
+            print(f"free: {gb(read_disk(cfg.path).free_u64)}")
+            results = cleanup.run_cache_steps(cfg.path, dry_run=a.dry_run)
+            if a.json:
+                print(json.dumps([r.as_dict() for r in results], indent=2))
+                return 0
+            for r in results:
+                extra = f" — freed {gb(r.freed_u64)}" if r.status == "done" else ""
+                detail = f" ({r.detail})" if r.detail else ""
+                print(f"  {r.status:<16} {r.label}{extra}{detail}")
+            if not a.dry_run:
+                total = sum(r.freed_u64 for r in results)
+                print(f"freed {gb(total)}; free now {gb(read_disk(cfg.path).free_u64)}")
+            if cfg.worktree_roots:
+                print("old worktrees: `agentprof cleanup --worktrees --dry-run` lists them")
+            return 0
+    except cleanup.Locked as exc:
+        print(f"agentprof: {exc}")
+        return 1
+
+
+def _cleanup_worktrees(cfg, a, gb) -> int:
+    import json
+
+    from agentprof import cleanup
+
+    if not cfg.worktree_roots:
+        print("no [disk] worktree_roots configured; nothing to list.")
+        return 0
+    found = cleanup.find_worktrees(cfg)
+    cands = [w for w in found if not w.reasons]
+    if a.json:
+        print(json.dumps([w.as_dict() for w in found], indent=2))
+        return 0
+    held: dict[str, int] = {}
+    for w in found:
+        for r in w.reasons:
+            key = "unpushed commits" if r.endswith("unpushed commit(s)") else r
+            held[key] = held.get(key, 0) + 1
+    print(f"{len(found)} worktree(s) under {', '.join(cfg.worktree_roots)}")
+    if held:
+        print("  kept: " + ", ".join(f"{n} {k}" for k, n in sorted(held.items())))
+    if not cands:
+        print("no worktrees can be removed.")
+        return 0
+    print(f"{len(cands)} can be removed ({gb(sum(w.size_u64 for w in cands))}):")
+    for w in sorted(cands, key=lambda w: -w.size_u64):
+        print(
+            f"  {w.name:<40} {gb(w.size_u64):>9}  last commit {w.last_commit_utc[:10]}  {w.branch}"
+        )
+    if a.dry_run:
+        return 0
+    if not a.yes:
+        try:
+            answer = input(
+                f"Remove these {len(cands)} worktrees? Branches and commits stay. [y/N] "
+            )
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("nothing removed.")
+            return 0
+    results = cleanup.remove_worktrees(cfg, [w.name for w in cands])
+    removed = [r for r in results if r["status"] == "removed"]
+    for r in results:
+        if r["status"] != "removed":
+            print(f"  {r['status']}: {r['name']} ({r.get('detail', '')})")
+    print(f"removed {len(removed)} worktree(s), about {gb(sum(r['freed_u64'] for r in removed))}")
+    return 0
+
+
 def cmd_uninstall(a) -> int:
     from agentprof import service
 
@@ -408,7 +519,10 @@ def build_parser():
 
     p = argparse.ArgumentParser(
         prog="agentprof",
-        description="Read-only local profiling toolkit. It observes; it never acts.",
+        description=(
+            "Local profiling toolkit. It observes and never acts on processes; its one cleanup "
+            "(`agentprof cleanup`) clears rebuildable caches when the disk runs low."
+        ),
     )
     p.add_argument("--version", action="version", version=f"agentprof {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -484,6 +598,24 @@ def build_parser():
     s = sub.add_parser("prune", help="apply retention and size caps")
     s.add_argument("--now", action="store_true")
     s.set_defaults(func=cmd_prune)
+
+    s = sub.add_parser(
+        "cleanup",
+        help="free disk space: clear caches that rebuild themselves; --worktrees for old worktrees",
+    )
+    s.add_argument("--dry-run", action="store_true", help="show what would run; change nothing")
+    s.add_argument(
+        "--worktrees",
+        action="store_true",
+        help="list old, clean, fully pushed worktrees under [disk] worktree_roots and offer to remove them",
+    )
+    s.add_argument("--yes", action="store_true", help="with --worktrees: do not ask")
+    s.add_argument("--json", action="store_true")
+    s.add_argument(
+        "--auto", action="store_true", help=argparse.SUPPRESS
+    )  # started by the collector
+    s.add_argument("--level", choices=["clean", "urgent"], default="clean", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_cleanup)
 
     s = sub.add_parser(
         "uninstall", help="stop and remove the LaunchAgent (data kept unless --purge)"

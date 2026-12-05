@@ -19,12 +19,13 @@ import signal
 import time
 from pathlib import Path
 
-from agentprof import clock, paths
+from agentprof import cleanup, clock, paths
 from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
 from agentprof.notify import notify_macos
 from agentprof.sampler.daemonwatch import DaemonWatch
+from agentprof.sampler.diskwatch import DiskWatch, read_disk
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
@@ -97,7 +98,15 @@ class Collector:
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
         self.watch = DaemonWatch(cfg.watch, floor_mb=c.interesting.min_rss_mb)
         self.notify_fn = notify_macos if cfg.watch.notify else None
-        self.pending_notes: list[tuple[str, str]] = []
+        # (title, message) for the daemon-watch notifier, or (title, message, notifier).
+        self.pending_notes: list[tuple] = []
+        self.disk = DiskWatch(cfg.disk)
+        self.disk_notify_fn = notify_macos if cfg.disk.notify else None
+        self.disk_reader = read_disk
+        self.launch_cleanup = cleanup.launch_auto
+        self.next_disk_mono = 0
+        self._pending_cleanup: str | None = None
+        self._inbox_done: list[Path] = []
         self.sysprocs = SystemProcessSampler(
             interval_s=c.system_interval_s,
             min_store_mb=c.interesting.min_rss_mb,
@@ -258,6 +267,7 @@ class Collector:
             for comp, n in self.host.failures.items():
                 if n in (1, 10, 100, 1000):
                     store.log("warn", "host", "metric unavailable", {"metric": comp, "count": n})
+            self._watch_disk(pair)
             cpu, rss = self.selfmon.measure()
             cov.update(
                 cycle_ms=int((clock.mono_now() - t_start) / 1e6),
@@ -268,11 +278,16 @@ class Collector:
             store.insert_coverage(cov)
             store.commit()
             self.watch.commit()
+            self.disk.commit()
             self._send_notes()
+            self._after_disk_commit()
         except Exception as exc:
             store.rollback()
             self.watch.rollback()
+            self.disk.rollback()
             self.pending_notes.clear()
+            self._pending_cleanup = None
+            self._inbox_done.clear()
             self.selfmon.fail("cycle")
             try:
                 store.log("error", "service", "cycle failed", {"error": repr(exc)[:300]})
@@ -338,13 +353,78 @@ class Collector:
             self.selfmon.fail("watch")
             self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
 
+    def _watch_disk(self, pair) -> None:
+        """Free-space lines and cleanup results; runs inside the cycle transaction."""
+        if not self.cfg.disk.enabled or pair.mono_ns < self.next_disk_mono:
+            return
+        self.next_disk_mono = pair.mono_ns + int(self.cfg.disk.interval_s * 1e9)
+        assert self.store is not None
+        try:
+            for f, summary in cleanup.read_inbox():
+                self.store.log("info", "disk", "cleanup finished", _cleanup_detail(summary))
+                self._inbox_done.append(f)
+            reading = self.disk_reader(self.cfg.disk.path)
+            for e in self.disk.observe(pair.ts_utc, reading):
+                self.store.log(
+                    "info" if e["kind"] == "clear" else "warn",
+                    "disk",
+                    e["log_message"],
+                    {
+                        k: e[k]
+                        for k in (
+                            "kind",
+                            "from_level",
+                            "level",
+                            "free_u64",
+                            "total_u64",
+                            "line_u64",
+                        )
+                    },
+                )
+                if e["kind"] == "worse" and self.disk_notify_fn is not None:
+                    self.pending_notes.append((e["title"], e["message"], self.disk_notify_fn))
+            level = self.disk.level
+            if level in ("clean", "urgent") and cleanup.should_launch(
+                self.cfg.disk, level, cleanup.load_state(), time.time()
+            ):
+                self._pending_cleanup = level
+        except Exception as exc:
+            self.selfmon.fail("disk")
+            self.store.log("error", "disk", "disk watch failed", {"error": repr(exc)[:200]})
+
+    def _after_disk_commit(self) -> None:
+        """Side effects of a committed disk check: drop logged summaries, start a cleanup."""
+        done, self._inbox_done = self._inbox_done, []
+        for f in done:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+        level, self._pending_cleanup = self._pending_cleanup, None
+        if level is None or cleanup.cleanup_running():
+            return
+        try:
+            self.launch_cleanup(level)
+            cleanup.save_state({"last_start_epoch": time.time(), "last_level": level})
+            assert self.store is not None
+            self.store.log("info", "disk", "cleanup started", {"level": level})
+        except Exception as exc:
+            self.selfmon.fail("cleanup")
+            try:
+                assert self.store is not None
+                self.store.log("error", "disk", "cleanup launch failed", {"error": repr(exc)[:200]})
+            except Exception:
+                pass
+
     def _send_notes(self) -> None:
         """Banners go out only after the events they announce are committed."""
         notes, self.pending_notes = self.pending_notes, []
-        for title, message in notes:
+        for note in notes:
+            title, message = note[0], note[1]
+            fn = note[2] if len(note) > 2 else self.notify_fn
             try:
-                assert self.notify_fn is not None
-                self.notify_fn(title, message)
+                assert fn is not None
+                fn(title, message)
             except Exception:
                 self.selfmon.fail("notify")
 
@@ -412,6 +492,7 @@ class Collector:
             "self_rss_u64": cov.get("self_rss_u64"),
             "last_cycle_ms": cov.get("cycle_ms"),
             "watch": self.watch.snapshot(),
+            "disk": self.disk.snapshot() if self.cfg.disk.enabled else None,
         }
         tmp = paths.status_file().with_suffix(".tmp")
         try:
@@ -419,6 +500,21 @@ class Collector:
             tmp.replace(paths.status_file())
         except OSError:
             pass
+
+
+def _cleanup_detail(summary: dict) -> dict:
+    """The parts of a cleanup summary worth keeping in the log."""
+    return {
+        "id": summary.get("id"),
+        "level": summary.get("level"),
+        "started_utc": summary.get("started_utc"),
+        "finished_utc": summary.get("finished_utc"),
+        "freed_u64": summary.get("freed_u64"),
+        "free_after_u64": summary.get("free_after_u64"),
+        "steps": {s.get("name"): s.get("status") for s in summary.get("steps") or []},
+        "worktree_candidates": len(summary.get("worktree_candidates") or []),
+        "error": summary.get("error"),
+    }
 
 
 def prune(store: Store, cfg: Config, *, ingester: Ingester | None = None) -> dict:

@@ -133,6 +133,8 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
 | `prune [--now]` | Retention + size cap (delegated to the collector while it holds the writer lock) |
 | `config [--init]` | Show effective config / write a default `config.toml` |
+| `cleanup [--dry-run] [--json]` | Free disk space: clear tool caches that rebuild themselves (skips any tool that is busy) |
+| `cleanup --worktrees [--dry-run] [--yes]` | List old, clean, fully pushed git worktrees under `[disk] worktree_roots`; ask, then remove |
 
 ## Configuration
 
@@ -171,13 +173,42 @@ daemons = { fseventsd = 3.0 }  # name -> warning size in GB (replaces the whole 
 renotify_step_gb = 2.0   # notify again for every further 2 GB of growth
 clear_ratio = 0.8        # the warning clears below 80% of the line
 notify = true            # macOS notification; log + `status` line regardless
+
+[disk]
+warn_gb = 100.0          # free space under this: warning + notification
+clean_gb = 50.0          # under this: the collector starts `agentprof cleanup --auto` (caches)
+urgent_gb = 20.0         # under this: that run also lists removable worktrees and notifies
+clear_margin_gb = 5.0    # a level clears this far above its line
+auto_clean = true        # false: warn only
+cooldown_h = 6.0         # at most one automatic run per 6 h (a worse level skips the wait)
+worktree_roots = []      # e.g. ["~/_code/duxre"]
+worktree_min_age_days = 7.0
 ```
 
-`[watch]` is agentprof's one user-facing side effect: a Notification Center banner (via
-`osascript`) when a watched root daemon passes its line. It never signals or restarts anything;
-the banner's `sudo killall fseventsd` is advice. Lines below `min_rss_mb` never fire, only other
-users' (root) processes are watched, invalid values fall back to the defaults, and a collector
-restart forgets the state (a daemon still over its line warns again).
+`[watch]` posts a Notification Center banner (via `osascript`) when a watched root daemon
+passes its line. It never signals or restarts anything; the banner's `sudo killall fseventsd`
+is advice. Lines below `min_rss_mb` never fire, only other users' (root) processes are watched,
+invalid values fall back to the defaults, and a collector restart forgets the state (a daemon
+still over its line warns again).
+
+`[disk]` watches free space on the data volume (added after the disk reached 98% full on
+2026-12-04 and Docker stopped). It is the one place agentprof deletes anything, and only things
+that come back by themselves:
+
+* **Automatic (below `clean_gb`)** — in a separate low-priority process, never in the 5 s
+  cycle: `brew cleanup -s`, `npm cache clean --force` (npm's `_npx`, where MCP servers run
+  from, is untouched), `dotnet nuget locals all --clear`, `uv cache prune`, VS Code's cached
+  extension installers, `docker builder prune -af` and `docker image prune -af` (never
+  volumes). Each step is skipped while its tool is busy (a build, install or test running) and
+  has a timeout. A banner reports what was freed; `agentprof status` shows the level and the
+  collector log records each run (component `disk`).
+* **Never automatic: worktrees.** Below `urgent_gb` the run only *lists* worktrees that could
+  go and says so in the banner. `agentprof cleanup --worktrees` shows the list and asks; it
+  re-checks each one right before removing it with `git worktree remove` (no `--force`).
+  A worktree qualifies only if it is clean, every commit is on a remote, it has had no commit
+  for `worktree_min_age_days`, no process (or Claude Code session) is working in it, and its
+  name is not in `worktree-keep.txt` in the agentprof home (or `.worktree-keep` in the root).
+  Branches and commits stay in the main repository.
 
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
 `AGENTPROF_INTERVAL_PROC`, `AGENTPROF_INTERVAL_DOCKER`, `AGENTPROF_DEBUG=1` (print swallowed

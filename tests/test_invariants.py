@@ -61,6 +61,20 @@ def test_never_acts_on_processes_or_limits():
     assert killers == {"wrapper.py"}
 
 
+def test_only_cleanup_deletes_anything():
+    """`agentprof cleanup` is the one exception to observe-only: deleting anything outside
+    agentprof's own data directory (worktrees, tool caches) happens only there."""
+    markers = ('"worktree", "remove"', 'prune", "-af', '"cache", "clean"', '"locals", "all"')
+    deleters = {p.name for p in PY_FILES if any(s in p.read_text() for s in markers)}
+    assert deleters == {"cleanup.py"}
+    from agentprof.cleanup import STEPS
+
+    for step in STEPS:  # Docker volumes hold user data; never pruned
+        assert "volume" not in " ".join(step.argv) and "--volumes" not in step.argv
+    src = (SRC / "cleanup.py").read_text()
+    assert '["git", "-C", w.main_repo, "worktree", "remove", w.path]' in src  # never --force
+
+
 def test_persistence_paths_use_redactor():
     """Every module that writes argv/cmdline/notes imports the redactor."""
     for name in (

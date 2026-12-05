@@ -122,6 +122,34 @@ class WatchConfig:
 
 
 @dataclass
+class DiskConfig:
+    """Free-space lines for the data volume (see ``sampler/diskwatch.py`` and ``cleanup.py``).
+
+    Below ``warn_gb`` free the collector logs a warning and notifies. Below ``clean_gb`` it also
+    starts ``agentprof cleanup --auto`` in the background (when ``auto_clean``): caches that
+    rebuild themselves, each skipped while its tool is busy. Below ``urgent_gb`` that run also
+    lists removable git worktrees under ``worktree_roots`` and asks (by notification) before
+    any are removed; worktrees are never removed automatically. A level clears once free space
+    is ``clear_margin_gb`` above its line. Automatic runs are at least ``cooldown_h`` apart,
+    except that reaching a worse level starts one at once. Invalid values fall back to the
+    defaults.
+    """
+
+    enabled: bool = True
+    path: str = "~"  # any path on the volume to watch
+    interval_s: float = 60.0
+    warn_gb: float = 100.0
+    clean_gb: float = 50.0
+    urgent_gb: float = 20.0
+    clear_margin_gb: float = 5.0
+    auto_clean: bool = True
+    cooldown_h: float = 6.0
+    notify: bool = True
+    worktree_roots: list[str] = field(default_factory=list)
+    worktree_min_age_days: float = 7.0
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -154,6 +182,7 @@ class Config:
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     runaway: RunawayConfig = field(default_factory=RunawayConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    disk: DiskConfig = field(default_factory=DiskConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -221,6 +250,7 @@ def load(path: Path | None = None) -> Config:
             "limiter",
             "runaway",
             "watch",
+            "disk",
             "offload",
             "discovery",
         ):
@@ -240,6 +270,7 @@ def load(path: Path | None = None) -> Config:
             except ValueError:
                 pass
     _validate_watch(cfg.watch)
+    _validate_disk(cfg.disk)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
@@ -266,6 +297,28 @@ def _validate_watch(w: WatchConfig) -> None:
         w.clear_ratio = default.clear_ratio
     if not isinstance(w.notify, bool):
         w.notify = default.notify
+
+
+def _validate_disk(d: DiskConfig) -> None:
+    """Fail closed to defaults, and keep the three lines in order (warn > clean > urgent)."""
+    default = DiskConfig()
+    for name in ("enabled", "auto_clean", "notify"):
+        if not isinstance(getattr(d, name), bool):
+            setattr(d, name, getattr(default, name))
+    if not isinstance(d.path, str) or not d.path:
+        d.path = default.path
+    for name, low in (("interval_s", 5.0), ("cooldown_h", 0.25), ("worktree_min_age_days", 1.0)):
+        v = getattr(d, name)
+        if not _is_num(v) or v < low:
+            setattr(d, name, getattr(default, name))
+    if not _is_num(d.clear_margin_gb) or d.clear_margin_gb < 0:
+        d.clear_margin_gb = default.clear_margin_gb
+    lines = (d.warn_gb, d.clean_gb, d.urgent_gb)
+    if not all(_is_num(v) and v > 0 for v in lines) or not d.warn_gb > d.clean_gb > d.urgent_gb:
+        d.warn_gb, d.clean_gb, d.urgent_gb = default.warn_gb, default.clean_gb, default.urgent_gb
+    if not isinstance(d.worktree_roots, list):
+        d.worktree_roots = []
+    d.worktree_roots = [r for r in d.worktree_roots if isinstance(r, str) and r]
 
 
 DEFAULT_TOML = """\
@@ -325,6 +378,19 @@ daemons = { fseventsd = 3.0 }  # name -> warning size in GB (replaces the whole 
 renotify_step_gb = 2.0       # warn again for every further 2 GB of growth
 clear_ratio = 0.8            # the warning clears below 80% of the line
 notify = true                # macOS notification on each warning (log + status regardless)
+
+[disk]
+# Free space on the data volume (the disk filled to 98% on 2026-12-04 and Docker stopped).
+path = "~"                   # any path on the volume to watch
+warn_gb = 100.0              # under this: warn
+clean_gb = 50.0              # under this: also run `agentprof cleanup --auto` (caches only)
+urgent_gb = 20.0             # under this: also list removable worktrees and ask before removing
+clear_margin_gb = 5.0        # a level clears this far above its line
+auto_clean = true            # false: warn only, never clean
+cooldown_h = 6.0             # at most one automatic cleanup per 6 h (a worse level skips this)
+notify = true
+worktree_roots = []          # e.g. ["~/_code/duxre"]: folders whose git worktrees may be listed
+worktree_min_age_days = 7.0  # only worktrees with no commit for this long
 
 [outcome]
 infra_exit_codes = [126, 127]
