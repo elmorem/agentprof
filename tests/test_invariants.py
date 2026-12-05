@@ -61,6 +61,44 @@ def test_never_acts_on_processes_or_limits():
     assert killers == {"wrapper.py"}
 
 
+def test_only_cleanup_deletes_anything():
+    """`agentprof cleanup` is the one exception to observe-only: deleting anything outside
+    agentprof's own data directory (worktrees, tool caches) happens only in cleanup.py."""
+    markers = ('"worktree", "remove"', 'prune", "-af', '"cache", "clean"', '"locals", "all"')
+    deleters = {p.name for p in PY_FILES if any(s in p.read_text() for s in markers)}
+    assert deleters == {"cleanup.py"}
+    # rmtree only where agentprof tidies its own files (uninstall --purge, spool archive,
+    # export/overhead temp dirs) and in cleanup.py.
+    rmtree = {p.name for p in PY_FILES if "rmtree(" in p.read_text()}
+    assert rmtree <= {"cleanup.py", "service.py", "ingest.py", "export.py", "overhead.py"}
+    from agentprof.cleanup import STEPS
+
+    for step in STEPS:  # Docker volumes hold user data; never pruned
+        assert "volume" not in " ".join(step.argv) and "--volumes" not in step.argv
+    src = (SRC / "cleanup.py").read_text()
+    assert '["git", "-C", w.main_repo, "worktree", "remove", w.path]' in src  # never --force
+
+
+def _imports(p: Path) -> set[str]:
+    out = set()
+    for node in ast.walk(_tree(p)):
+        if isinstance(node, ast.Import):
+            out.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            out.add(node.module)
+            out.update(f"{node.module}.{a.name}" for a in node.names)
+    return out
+
+
+def test_collector_never_loads_the_deleting_module():
+    """The always-running observer starts cleanups as a separate process; it never imports
+    cleanup.py, so it cannot call deletion code by accident."""
+    for name in ("collector.py", "cleanup_ipc.py", "sampler/diskwatch.py"):
+        assert "agentprof.cleanup" not in _imports(SRC / name), name
+    # `nice` appears only as /usr/bin/nice in argv: it lowers agentprof's own child's priority.
+    assert '"/usr/bin/nice"' in (SRC / "cleanup_ipc.py").read_text()
+
+
 def test_persistence_paths_use_redactor():
     """Every module that writes argv/cmdline/notes imports the redactor."""
     for name in (

@@ -71,6 +71,26 @@ def starts_file() -> Path:
     return home() / "collector-starts.json"
 
 
+def cleanup_lock() -> Path:
+    """Held by a running `agentprof cleanup`, so two runs never overlap."""
+    return home() / "cleanup.lock"
+
+
+def cleanup_state_file() -> Path:
+    """When the collector last started an automatic cleanup (survives collector restarts)."""
+    return home() / "cleanup-state.json"
+
+
+def cleanup_inbox() -> Path:
+    """Finished cleanup runs drop a JSON summary here; the collector logs and removes it."""
+    return home() / "cleanup-inbox"
+
+
+def worktree_keep_file() -> Path:
+    """Worktree folder names (one per line) that cleanup must never list or remove."""
+    return home() / "worktree-keep.txt"
+
+
 def launch_agents_dir() -> Path:
     return Path.home() / "Library" / "LaunchAgents"
 
