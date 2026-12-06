@@ -298,7 +298,8 @@ CREATE TABLE collection_coverage (
   uss_success INTEGER, uss_attempted INTEGER,
   docker_ok INTEGER, docker_skipped TEXT,
   self_cpu_percent_since_start REAL, self_rss_u64 INTEGER,
-  gaps_json TEXT                              -- recorded sleep/wake or missed cycles
+  gaps_json TEXT,                             -- recorded sleep/wake or missed cycles
+  procs_truncated TEXT                        -- NULL | walk | rows (process walk hit its budget; §M.11)
 );
 ```
 
@@ -882,3 +883,26 @@ add free-space lines (`[disk]`, defaults 100 / 50 / 20 GB):
    that ends without a summary is logged once. The child posts its own banner (it has no DB).
 5. "Freed" is the change in volume free space while a step ran: approximate, since other
    processes write meanwhile and APFS snapshots can hold deleted blocks until thinned.
+
+### M.11 Sampling through a swap storm (2026-12-06)
+
+On 2026-12-05 a leak filled 68 GB of swap and ended in a WindowServer watchdog panic. The
+collector's last cycle took 237 s (202 s in the process walk, every call page-faulting) and the
+next never finished, so the final 18 minutes had no samples; ~55 GB also went unattributed.
+
+1. A process walk has a time budget, `collect.proc_budget_s` (10 s; 0 = none), checked between
+   processes. A walk cut short keeps its cached per-process state, and the next walk resumes at
+   the pid where it stopped, so a sustained stall does not starve the same (newest) pids.
+2. `collection_coverage.procs_truncated` records each cut: `walk` (the process list is partial)
+   or `rows` (all processes seen, not all interesting ones stored). On a `walk` cut the host
+   sample's `pytest_runs`/`pytest_workers` are NULL (absent, not an undercount) and runaway
+   tracking skips the cycle, since unreached members would make groups look ended or split.
+   The collector log notes the 1st, 10th, 100th and 1000th cut. §J.0's per-cycle target does
+   not apply to cut cycles.
+3. `top` (root daemons' footprint) is also started when macOS reports memory pressure warning
+   or worse, not only when a daemon's RSS passes `system_escalate_gb`: a daemon whose memory
+   is compressed or swapped out has a small RSS. Still at most every 2 minutes; a `top` that
+   does not finish in time is killed.
+4. Limit: the budget cannot interrupt one call that blocks (a page fault inside psutil, the
+   initial pid list, ingest or the host sample itself). Committing the host sample in its own
+   transaction before the walk would guarantee it survives; that is a follow-up.

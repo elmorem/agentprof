@@ -238,15 +238,20 @@ class Collector:
                     rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
                     cov["proc_ms"] = int((clock.mono_now() - t_proc) / 1e6)
                     proc_rows = rows
-                    host_row["pytest_runs"] = pst.pytest_runs
-                    host_row["pytest_workers"] = pst.pytest_workers
+                    partial = pst.truncated_phase == "walk"
+                    # A partial process list undercounts: absent, never a misleading low value.
+                    host_row["pytest_runs"] = None if partial else pst.pytest_runs
+                    host_row["pytest_workers"] = None if partial else pst.pytest_workers
                     if pst.truncated:
+                        cov["procs_truncated"] = pst.truncated_phase
                         self._log_truncated_walk(pst)
                     pressure = (host_row.get("os_pressure_level") or 0) >= 2
                     sys_recs = self._sample_system(
                         pair, host_id, boot_id, proc_rows, pressure=pressure
                     )
-                    self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
+                    if not partial:
+                        # Groups whose members were not reached would look ended or split.
+                        self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -323,17 +328,18 @@ class Collector:
         self._write_status(cov)
 
     def _log_truncated_walk(self, pst) -> None:
-        """A process walk hit its time budget; logged at 1, 10, 100, ... occurrences."""
+        """A process walk hit its time budget; every cut is in collection_coverage, and the
+        log gets a line at the 1st, 10th, 100th and 1000th."""
         assert self.store is not None
         self.walks_truncated += 1
         n = self.walks_truncated
-        if n == 1 or (n >= 10 and str(n).rstrip("0") == "1"):
+        if n in (1, 10, 100, 1000):
             self.store.log(
                 "warn",
                 "procs",
                 "process walk cut short at its time budget",
                 {"count": n, "budget_s": self.cfg.collect.proc_budget_s,
-                 "seen": pst.n_seen, "stored": pst.n_stored},
+                 "phase": pst.truncated_phase, "seen": pst.n_seen, "stored": pst.n_stored},
             )  # fmt: skip
 
     def _sample_system(

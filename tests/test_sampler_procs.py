@@ -230,23 +230,60 @@ def test_compressed_process_is_visible_through_footprint():
     assert st.procs[1].ppid == 30 and st.procs[1].ctime_ns == int(T0 * 1e9)
 
 
-def test_walk_stops_at_its_time_budget_and_keeps_what_it_has():
-    # A swapping machine makes every per-process call slow; the walk must give up rather than
-    # hold the cycle (and the host sample) hostage. Each clock read here costs 1 s.
-    ticks = iter(range(10_000))
-    big = [FakeProc(proc_info(1000 + i, 1, T0, rss=900 * 2**20)) for i in range(20)]
-    s = sampler(big, {1000 + i: 1000 + i for i in range(20)}, budget_s=5.0,
-                mono_fn=lambda: float(next(ticks)))  # fmt: skip
-    rows, st = s.sample("t", 1, "h", 1, [])
-    assert st.truncated
-    assert 0 < st.n_seen < 20, "the walk stopped part-way"
-    assert len(rows) <= st.n_seen
-    seen_before = set(s._prev_stored)
+def _counting_clock():
+    """A monotonic clock that advances 1 s per read: the sampler reads it once per process in
+    each loop, so a budget of N seconds is a budget of about N clock reads."""
+    n = {"t": -1}
 
-    s.budget_s = None  # the next cycle is fast again
-    rows, st = s.sample("t", 2, "h", 1, [])
+    def mono():
+        n["t"] += 1
+        return float(n["t"])
+
+    return mono
+
+
+def _twenty_big():
+    plist = [FakeProc(proc_info(1000 + i, 1, T0, rss=900 * 2**20)) for i in range(20)]
+    return plist, {1000 + i: 1000 + i for i in range(20)}
+
+
+def test_walk_cut_short_keeps_state_and_next_walk_resumes_where_it_stopped():
+    plist, pgids = _twenty_big()
+    s = sampler(plist, pgids, mono_fn=_counting_clock())
+    _rows, st = s.sample("t", 1, "h", 1, [])  # no budget yet: a full walk fills the caches
     assert not st.truncated and st.n_seen == 20
-    assert seen_before <= s._prev_stored, "a cut-short walk does not forget unreached processes"
+    full_stored, full_cpu = set(s._prev_stored), set(s._prev_cpu)
+    assert len(full_stored) == 20
+
+    s.budget_s = 6.5  # the deadline passes after 6 processes of the walk
+    _rows, st = s.sample("t", 2, "h", 1, [])
+    assert st.truncated_phase == "walk"
+    assert st.n_seen == 6 and [r.pid for r in st.procs] == list(range(1000, 1006))
+    assert s._prev_stored == full_stored and set(s._prev_cpu) == full_cpu, (
+        "identities the cut walk never reached are not forgotten"
+    )
+
+    _rows, st = s.sample("t", 3, "h", 1, [])
+    assert [r.pid for r in st.procs] == list(range(1006, 1012)), "resumes at the next pid"
+    _rows, st = s.sample("t", 4, "h", 1, [])
+    assert [r.pid for r in st.procs] == list(range(1012, 1018))
+    _rows, st = s.sample("t", 5, "h", 1, [])
+    assert [r.pid for r in st.procs] == [1018, 1019, 1000, 1001, 1002, 1003], "wraps around"
+
+    s.budget_s = None
+    _rows, st = s.sample("t", 9, "h", 1, [])
+    assert not st.truncated and st.n_seen == 20 and s._resume_pid == 0
+
+
+def test_rows_phase_cut_keeps_complete_counts():
+    plist, pgids = _twenty_big()
+    # 1 read to set the deadline + 20 in the walk; the row loop then gets 5 more.
+    s = sampler(plist, pgids, budget_s=25.5, mono_fn=_counting_clock())
+    rows, st = s.sample("t", 1, "h", 1, [])
+    assert st.truncated_phase == "rows"
+    assert st.n_seen == 20 and len(st.procs) == 20, "the process list itself is complete"
+    assert len(rows) == 5
+    assert s._resume_pid == 0, "a complete walk starts from the beginning next time"
 
 
 def test_no_budget_means_no_limit():
@@ -255,3 +292,10 @@ def test_no_budget_means_no_limit():
                 mono_fn=lambda: clock_reads.append(1) or 0.0)  # fmt: skip
     _rows, st = s.sample("t", 1, "h", 1, [])
     assert not st.truncated and st.n_seen == 1 and clock_reads == []
+
+
+def test_rotate_from():
+    assert procs_mod.rotate_from([1, 3, 5, 7], 0, key=int) == [1, 3, 5, 7]
+    assert procs_mod.rotate_from([1, 3, 5, 7], 4, key=int) == [5, 7, 1, 3]
+    assert procs_mod.rotate_from([1, 3, 5, 7], 5, key=int) == [5, 7, 1, 3]
+    assert procs_mod.rotate_from([1, 3, 5, 7], 9, key=int) == [1, 3, 5, 7]

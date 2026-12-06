@@ -37,21 +37,60 @@ def _logs(c: Collector, component: str) -> list[tuple[str, str, dict]]:
     ]
 
 
-def test_cut_short_walk_still_writes_the_host_sample_and_logs_once():
-    c = _collector(proc_budget_s=5.0)
+def _counting_clock():
+    n = {"t": -1}
+
+    def mono():
+        n["t"] += 1
+        return float(n["t"])
+
+    return mono
+
+
+def _last(c: Collector, sql: str):
+    assert c.store is not None
+    row = c.store.conn.execute(sql).fetchone()
+    return tuple(row) if row is not None else None
+
+
+def test_cut_short_walk_keeps_host_samples_and_marks_partial_data():
+    c = _collector(proc_budget_s=4.5)  # the walk stops after ~4 processes of this machine
     c.sysprocs.start_top = lambda: (_ for _ in ()).throw(OSError("no top in tests"))
-    ticks = iter(range(1_000_000))
-    c.procs.mono_fn = lambda: float(next(ticks)) * 100.0  # every clock read is 100 s later
+    c.procs.mono_fn = _counting_clock()
+    observed: list = []
+    c._observe_runaways = lambda *a, **kw: observed.append(1)
     try:
         for _ in range(3):
             c.cycle()
-        assert c.store is not None
-        n_host = c.store.conn.execute("SELECT count(*) FROM host_sample").fetchone()[0]
-        assert n_host == 3, "each cycle commits its host sample despite the slow walk"
+        n_host = _last(c, "SELECT count(*) FROM host_sample")[0]
+        assert n_host == 3, "each cycle commits its host sample despite the cut walk"
+        assert _last(c, "SELECT pytest_runs, pytest_workers FROM host_sample ORDER BY id DESC") == (
+            None,
+            None,
+        ), "a partial process list gives absent pytest counts, not an undercount"
+        marks = c.store.conn.execute(  # type: ignore[union-attr]
+            "SELECT procs_truncated FROM collection_coverage ORDER BY rowid"
+        ).fetchall()
+        assert [m[0] for m in marks] == ["walk"] * 3
+        assert observed == [], "runaway tracking skips cycles with a partial process list"
         warns = _logs(c, "procs")
         assert [m for _, m, _ in warns] == ["process walk cut short at its time budget"]
-        assert warns[0][2]["count"] == 1 and warns[0][2]["budget_s"] == 5.0
-        assert c.walks_truncated == 3, "counted every time, logged at 1, 10, 100, ..."
+        assert warns[0][2]["count"] == 1 and warns[0][2]["phase"] == "walk"
+        assert c.walks_truncated == 3
+    finally:
+        c.close()
+
+
+def test_complete_walk_is_unmarked_and_tracks_runaways():
+    c = _collector(proc_budget_s=0)
+    c.sysprocs.start_top = lambda: (_ for _ in ()).throw(OSError("no top in tests"))
+    observed: list = []
+    c._observe_runaways = lambda *a, **kw: observed.append(1)
+    try:
+        c.cycle()
+        assert _last(c, "SELECT procs_truncated FROM collection_coverage") == (None,)
+        assert _last(c, "SELECT pytest_runs FROM host_sample")[0] is not None
+        assert observed == [1]
     finally:
         c.close()
 

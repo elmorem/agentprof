@@ -151,6 +151,11 @@ class SystemProcessSampler:
             result = parse_top(out or "")
         except Exception:
             result = {}
+            try:  # never leave a stuck top behind; it now also runs under memory pressure
+                self.top_proc.kill()
+                self.top_proc.wait(timeout=1)
+            except Exception:
+                pass
         self.top_proc = None
         return result
 
