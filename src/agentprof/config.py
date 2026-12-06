@@ -35,6 +35,9 @@ class CollectConfig:
     # footprint only when one is resident above system_escalate_gb (top costs ~1.7 s CPU).
     system_interval_s: float = 15.0
     system_escalate_gb: float = 1.0
+    # Time limit for one process walk; past it the walk stops and the cycle keeps what it has,
+    # so the host sample is still written while the machine is swapping hard. 0 = no limit.
+    proc_budget_s: float = 10.0
     interesting: InterestingConfig = field(default_factory=InterestingConfig)
 
 
@@ -338,7 +341,8 @@ idle_every_n = 12            # idle-but-large processes stored every 12th proc c
 docker_interval_s = 15
 docker_enabled = true
 system_interval_s = 15       # root/system processes via /bin/ps (~40 ms CPU per call)
-system_escalate_gb = 1.0     # ... and their footprint via top when one exceeds this
+system_escalate_gb = 1.0     # ... and their footprint via top when one exceeds this (or under pressure)
+proc_budget_s = 10           # stop a process walk after this long (keeps samples flowing while swapping)
 
 [collect.interesting]
 # full detail only for processes above thresholds (or attributed to a job)

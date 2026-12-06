@@ -228,3 +228,30 @@ def test_compressed_process_is_visible_through_footprint():
     assert r[31]["phys_footprint_u64"] == 13 * gib
     assert {p.pid: p.footprint for p in st.procs} == fps
     assert st.procs[1].ppid == 30 and st.procs[1].ctime_ns == int(T0 * 1e9)
+
+
+def test_walk_stops_at_its_time_budget_and_keeps_what_it_has():
+    # A swapping machine makes every per-process call slow; the walk must give up rather than
+    # hold the cycle (and the host sample) hostage. Each clock read here costs 1 s.
+    ticks = iter(range(10_000))
+    big = [FakeProc(proc_info(1000 + i, 1, T0, rss=900 * 2**20)) for i in range(20)]
+    s = sampler(big, {1000 + i: 1000 + i for i in range(20)}, budget_s=5.0,
+                mono_fn=lambda: float(next(ticks)))  # fmt: skip
+    rows, st = s.sample("t", 1, "h", 1, [])
+    assert st.truncated
+    assert 0 < st.n_seen < 20, "the walk stopped part-way"
+    assert len(rows) <= st.n_seen
+    seen_before = set(s._prev_stored)
+
+    s.budget_s = None  # the next cycle is fast again
+    rows, st = s.sample("t", 2, "h", 1, [])
+    assert not st.truncated and st.n_seen == 20
+    assert seen_before <= s._prev_stored, "a cut-short walk does not forget unreached processes"
+
+
+def test_no_budget_means_no_limit():
+    clock_reads = []
+    s = sampler([FakeProc(proc_info(1100, 1, T0))], {1100: 1100}, budget_s=0,
+                mono_fn=lambda: clock_reads.append(1) or 0.0)  # fmt: skip
+    _rows, st = s.sample("t", 1, "h", 1, [])
+    assert not st.truncated and st.n_seen == 1 and clock_reads == []

@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -80,6 +81,8 @@ class ProcCycleStats:
     vanished: int = 0
     pytest_runs: int = 0
     pytest_workers: int = 0
+    # The walk ran out of its time budget and stopped early (rows and counts are partial).
+    truncated: bool = False
     # Every own process this cycle, for runaway-group detection (not stored as-is).
     procs: list = field(default_factory=list)
     pytest_pids: set = field(default_factory=set)
@@ -224,8 +227,14 @@ class ProcessSampler:
         uid: int | None = None,
         fast_path: bool = True,
         footprint_fn: Callable[[int], int | None] = footprint.phys_footprint,
+        budget_s: float | None = None,
+        mono_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.ps = psutil_mod
+        # Under heavy swapping every call can page-fault; on 2026-12-05 one walk took 202 s and
+        # the next never finished, so the host samples of the final minutes were never written.
+        self.budget_s = budget_s if budget_s and budget_s > 0 else None
+        self.mono_fn = mono_fn
         self.footprint_fn = footprint_fn
         self.getpgid = getpgid
         self.min_cpu = min_cpu_percent
@@ -266,6 +275,7 @@ class ProcessSampler:
     ) -> tuple[list[dict], ProcCycleStats]:
         self.cycle += 1
         stats = ProcCycleStats()
+        deadline = self.mono_fn() + self.budget_s if self.budget_s else None
         do_uss = self.cycle % self.uss_every_n == 0
         do_idle = self.cycle % self.idle_every_n == 0
         by_pgid = {j.pgid: j for j in jobs}
@@ -277,6 +287,9 @@ class ProcessSampler:
         parent: dict[int, int] = {}
         ctime_of: dict[int, float] = {}
         for pid, info in self._entries():
+            if deadline is not None and self.mono_fn() > deadline:
+                stats.truncated = True
+                break
             stats.n_seen += 1
             ct = info.get("create_time")
             if pid is None or ct is None:
@@ -326,6 +339,9 @@ class ProcessSampler:
         rows: list[dict] = []
         live: set[tuple[int, int]] = set()
         for info, ident, pgid, fp in seen:
+            if deadline is not None and self.mono_fn() > deadline:
+                stats.truncated = True
+                break
             live.add(ident)
             pid, ctime_ns = ident
             ct_epoch = ctime_ns / 1e9
@@ -400,6 +416,9 @@ class ProcessSampler:
                     self._uss_denied.add(ident)  # macOS denies task_for_pid; don't retry
             rows.append(row)
 
+        if stats.truncated:
+            # `live` is incomplete: forgetting now would drop state for processes not reached.
+            return rows, stats
         # Forget identities that are gone (bounded memory over a week-long run).
         for ident in [k for k in self._prev_cpu if k not in live]:
             del self._prev_cpu[ident]

@@ -9,7 +9,9 @@ them:
 * ``/bin/ps`` - resident size of every process; ~40 ms of CPU, run every ``interval_s``;
 * ``/usr/bin/top`` - ``phys_footprint`` (Activity Monitor's "Memory", incl. compressed
   memory); ~1.7 s of CPU, so it runs only *escalated*: in the background, when some other
-  user's process is resident above ``escalate_gb``, at most every ``top_min_interval_s``.
+  user's process is resident above ``escalate_gb`` or the host reports memory pressure, at
+  most every ``top_min_interval_s``. Pressure matters because a daemon whose memory has been
+  compressed or swapped out shows a small RSS, so ``ps`` alone never escalates for it.
 
 Rows are stored like other process samples (``pgid`` = -1, no job attribution) when large
 enough, and passed to runaway detection. Observes only.
@@ -153,9 +155,17 @@ class SystemProcessSampler:
         return result
 
     def sample(
-        self, ts_utc: str, mono_ns: int, now_epoch: float, host_id: str, boot_id: int
+        self,
+        ts_utc: str,
+        mono_ns: int,
+        now_epoch: float,
+        host_id: str,
+        boot_id: int,
+        *,
+        pressure: bool = False,
     ) -> tuple[list[dict], list[ProcRecord]]:
-        """Returns ``(rows to store, records for runaway detection)``."""
+        """Returns ``(rows to store, records for runaway detection)``. ``pressure``: the host
+        is at memory pressure warning or worse, which escalates to ``top`` on its own."""
         self.next_mono = mono_ns + self.interval_ns
         try:
             procs = parse_ps(self.run_ps(), now_epoch, self.uid)
@@ -181,7 +191,7 @@ class SystemProcessSampler:
             for pid, v in self.footprints.items()
             if pid in by_pid and by_pid[pid].ctime_ns == v[0]
         }
-        big = any(
+        big = pressure or any(
             p.rss >= self.escalate or p.rss >= self.escalate_names.get(p.name, self.escalate)
             for p in procs
         )
