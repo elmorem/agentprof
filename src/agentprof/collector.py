@@ -117,6 +117,7 @@ class Collector:
         self.launch_cleanup = cleanup_ipc.launch_auto
         self.next_disk_mono = 0
         self.disk_read_failures = 0
+        self._host_fail_logged: dict[str, int] = {}  # metric -> failure count last logged
         self._pending_cleanup: tuple[str, str] | None = None  # (level, run id) to launch
         self._pending_state: dict | None = None  # cleanup-state.json to write after commit
         self._inbox_done: list[tuple[Path, bool]] = []  # (file, unreadable) to remove
@@ -356,7 +357,9 @@ class Collector:
                 self.docker.transitions.clear()
 
             for comp, n in self.host.failures.items():
-                if n in (1, 10, 100, 1000):
+                # The counts are cumulative: log when one reaches a milestone, not every cycle after.
+                if n in (1, 10, 100, 1000) and self._host_fail_logged.get(comp) != n:
+                    self._host_fail_logged[comp] = n
                     store.log("warn", "host", "metric unavailable", {"metric": comp, "count": n})
             self._watch_disk(pair)
             cpu, rss = self.selfmon.measure()

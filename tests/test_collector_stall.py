@@ -231,3 +231,26 @@ def test_failed_host_sample_skips_sampling_but_not_housekeeping():
         assert c.last_sample_utc is None
     finally:
         c.close()
+
+
+def test_a_metric_that_failed_once_is_logged_once():
+    c = _collector()
+    c.sysprocs.start_top = lambda: (_ for _ in ()).throw(OSError("no top in tests"))
+    real_run = c.host._run
+    calls = {"n": 0}
+
+    def run(cmd):
+        if cmd == ["sysctl", "vm.swapusage"]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("sysctl timed out")
+        return real_run(cmd)
+
+    c.host._run = run
+    try:
+        for _ in range(4):
+            c.cycle()
+        warns = [d for _, m, d in _logs(c, "host") if m == "metric unavailable"]
+        assert warns == [{"metric": "swapusage", "count": 1}]
+    finally:
+        c.close()
