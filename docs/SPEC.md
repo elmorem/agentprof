@@ -903,6 +903,21 @@ next never finished, so the final 18 minutes had no samples; ~55 GB also went un
    or worse, not only when a daemon's RSS passes `system_escalate_gb`: a daemon whose memory
    is compressed or swapped out has a small RSS. Still at most every 2 minutes; a `top` that
    does not finish in time is killed.
-4. Limit: the budget cannot interrupt one call that blocks (a page fault inside psutil, the
-   initial pid list, ingest or the host sample itself). Committing the host sample in its own
-   transaction before the walk would guarantee it survives; that is a follow-up.
+4. The budget cannot interrupt one call that blocks (a page fault inside psutil, the initial
+   pid list). So a cycle is now:
+   - **transaction 1**: gap lines, the host sample, and a coverage row holding the gaps;
+   - spool ingest, each file in its own transaction;
+   - the process walk and the root-process `ps` read, with **no transaction open**, so a slow
+     walk never holds the write lock;
+   - **transaction 2**: process rows, runaways, Docker poll when due, disk watch, the host
+     row's `pytest_runs`/`pytest_workers` (UPDATE) and the rest of the coverage row (UPDATE).
+
+   A walk that blocks or fails can no longer cost the host sample or the gap record. Meanings:
+   `collection_coverage.cycle_ms` NULL = that cycle's second half did not finish;
+   `host_sample.pytest_runs`/`pytest_workers` NULL = not measured (walk cut short, failed or
+   still running; a reader can see NULL on the newest row for the length of a walk). An
+   incident whose window has no pytest count at all gets the pattern `unknown-load`, not
+   `many-processes`. If the host sample fails, sampling stops for that cycle ("host sample
+   failed") but ingest, incidents and pruning still run. Cost: one extra commit per cycle
+   (~70 MB/day of WAL, small next to the ~12 GB/day already written). Still not covered: the
+   host sample itself blocking (a few sysctl reads).

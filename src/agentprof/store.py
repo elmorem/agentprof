@@ -312,14 +312,23 @@ class Store:
             pass
 
     # ------------------------------------------------------------------ writes
-    def insert_host_sample(self, row: dict) -> None:
+    def insert_host_sample(self, row: dict) -> int:
+        """Insert one host sample; returns its row id."""
         row = {**row, "host_id": row.get("host_id") or self.host_id}
-        self.conn.execute(
+        cur = self.conn.execute(
             _insert_sql("host_sample", HOST_SAMPLE_COLUMNS),
             tuple(
                 row.get(c) if c != "disk_busy_available" else int(row.get(c) or 0)
                 for c in HOST_SAMPLE_COLUMNS
             ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def set_host_pytest(self, row_id: int, runs: int | None, workers: int | None) -> None:
+        """Fill in a committed host sample's pytest counts once the process walk is done."""
+        self.conn.execute(
+            "UPDATE host_sample SET pytest_runs = ?, pytest_workers = ? WHERE id = ?",
+            (runs, workers, row_id),
         )
 
     def insert_process_samples(self, rows: Iterable[dict]) -> int:
@@ -346,10 +355,20 @@ class Store:
             self.conn.executemany(_insert_sql("container_sample", CONTAINER_SAMPLE_COLUMNS), data)
         return len(data)
 
-    def insert_coverage(self, row: dict) -> None:
-        self.conn.execute(
+    def insert_coverage(self, row: dict) -> int:
+        """Insert a coverage row; returns its rowid."""
+        cur = self.conn.execute(
             _insert_sql("collection_coverage", COVERAGE_COLUMNS),
             tuple(row.get(c) for c in COVERAGE_COLUMNS),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update_coverage(self, row_id: int, row: dict) -> None:
+        """Complete a coverage row written earlier in the cycle (its time and gaps stay)."""
+        cols = [c for c in COVERAGE_COLUMNS if c not in ("ts_utc", "mono_ns", "gaps_json")]
+        self.conn.execute(
+            f"UPDATE collection_coverage SET {', '.join(f'{c} = ?' for c in cols)} WHERE rowid = ?",
+            (*(row.get(c) for c in cols), row_id),
         )
 
     def upsert_runaways(self, rows: Iterable[dict]) -> int:

@@ -477,6 +477,7 @@ PATTERN_TEXT = {
     "runaway-leak": "runaway leak",
     "test-load": "test load",
     "many-processes": "many processes",
+    "unknown-load": "load not measured (process walks cut short)",
 }
 
 

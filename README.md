@@ -284,8 +284,8 @@ run-up to the next one, the collector records:
   the cycle keeps what it has, so host samples keep flowing (on 2026-12-05 one walk took 202 s
   and the next never finished, losing the 18 minutes before a watchdog panic). Each cut is
   marked in `collection_coverage.procs_truncated`, and the next walk resumes where it stopped.
-  The budget is checked between processes, so one call that blocks can still stall a cycle
-  (SPEC §M.11);
+  The budget is checked between processes, so one call that blocks can still stall a cycle;
+  the host sample is therefore committed on its own before the walk starts (SPEC §M.11);
 * every stretch at macOS pressure warning or worse, or with CPU averaging ≥ 90 % over 3
   minutes (macOS can say "normal" while the machine is pinned), as a permanent **incident** (kept beyond the
   14-day sample retention) with swap, pytest load, refusals, the largest groups and any runaway
