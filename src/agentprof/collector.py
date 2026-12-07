@@ -97,7 +97,9 @@ class Collector:
             idle_every_n=c.idle_every_n,
             store_cmdline=cfg.privacy.store_cmdline,
             redact_patterns=cfg.privacy.redact_patterns,
+            budget_s=c.proc_budget_s,
         )
+        self.walks_truncated = 0
         self.docker = docker or DockerSampler(
             interval_s=c.docker_interval_s, max_backoff_s=c.docker_max_backoff_s
         )
@@ -236,10 +238,20 @@ class Collector:
                     rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
                     cov["proc_ms"] = int((clock.mono_now() - t_proc) / 1e6)
                     proc_rows = rows
-                    host_row["pytest_runs"] = pst.pytest_runs
-                    host_row["pytest_workers"] = pst.pytest_workers
-                    sys_recs = self._sample_system(pair, host_id, boot_id, proc_rows)
-                    self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
+                    partial = pst.truncated_phase == "walk"
+                    # A partial process list undercounts: absent, never a misleading low value.
+                    host_row["pytest_runs"] = None if partial else pst.pytest_runs
+                    host_row["pytest_workers"] = None if partial else pst.pytest_workers
+                    if pst.truncated:
+                        cov["procs_truncated"] = pst.truncated_phase
+                        self._log_truncated_walk(pst)
+                    pressure = (host_row.get("os_pressure_level") or 0) >= 2
+                    sys_recs = self._sample_system(
+                        pair, host_id, boot_id, proc_rows, pressure=pressure
+                    )
+                    if not partial:
+                        # Groups whose members were not reached would look ended or split.
+                        self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -315,14 +327,36 @@ class Collector:
         self._maybe_prune(pair.mono_ns)
         self._write_status(cov)
 
-    def _sample_system(self, pair, host_id: str, boot_id: int, proc_rows: list[dict]) -> list:
+    def _log_truncated_walk(self, pst) -> None:
+        """A process walk hit its time budget; every cut is in collection_coverage, and the
+        log gets a line at the 1st, 10th, 100th and 1000th."""
+        assert self.store is not None
+        self.walks_truncated += 1
+        n = self.walks_truncated
+        if n in (1, 10, 100, 1000):
+            self.store.log(
+                "warn",
+                "procs",
+                "process walk cut short at its time budget",
+                {"count": n, "budget_s": self.cfg.collect.proc_budget_s,
+                 "phase": pst.truncated_phase, "seen": pst.n_seen, "stored": pst.n_stored},
+            )  # fmt: skip
+
+    def _sample_system(
+        self, pair, host_id: str, boot_id: int, proc_rows: list[dict], *, pressure: bool = False
+    ) -> list:
         """Other users' processes (root daemons) when due; rows are appended to proc_rows."""
         if not self.sysprocs.due(pair.mono_ns):
             return []
         failures_before = self.sysprocs.failures
         try:
             rows, recs = self.sysprocs.sample(
-                pair.ts_utc, pair.mono_ns, clock.parse_utc(pair.ts_utc), host_id, boot_id
+                pair.ts_utc,
+                pair.mono_ns,
+                clock.parse_utc(pair.ts_utc),
+                host_id,
+                boot_id,
+                pressure=pressure,
             )
         except Exception as exc:
             self.selfmon.fail("sysprocs")

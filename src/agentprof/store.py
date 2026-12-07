@@ -122,6 +122,7 @@ COVERAGE_COLUMNS = (
     "gaps_json",
     "proc_ms",
     "docker_ms",
+    "procs_truncated",
 )
 
 

@@ -163,3 +163,20 @@ def test_real_ps_sees_root_processes():
     rows, _recs = s.sample("t", 0, time.time(), "h", 1)
     names = {r["name"] for r in rows}
     assert "launchd" in names or "WindowServer" in names or "logd" in names
+
+
+def test_memory_pressure_escalates_to_top_even_when_daemons_look_small():
+    # A root daemon whose memory is compressed or swapped out has a small RSS; on 2026-12-05
+    # ~55 GB went unattributed because ps alone never triggered a footprint read.
+    started = []
+    s = sp.SystemProcessSampler(
+        uid=501, run_ps=lambda: ps_text(0.3), start_top=lambda: started.append(1) or FakeTop()
+    )
+    s.sample("t1", 0, NOW, "h", 1, pressure=False)
+    assert started == []
+    s.sample("t2", 15 * NS, NOW + 15, "h", 1, pressure=True)
+    assert started == [1]
+    rows, _recs = s.sample("t3", 30 * NS, NOW + 30, "h", 1, pressure=True)
+    assert started == [1], "still rate-limited by top_min_interval_s"
+    r = {x["name"]: x for x in rows}
+    assert r["fseventsd"]["phys_footprint_u64"] == 19 * GIB, "top's footprint is attached"

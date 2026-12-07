@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -80,9 +81,17 @@ class ProcCycleStats:
     vanished: int = 0
     pytest_runs: int = 0
     pytest_workers: int = 0
+    # Where the walk ran out of its time budget: None (complete), "walk" (the process list
+    # itself is partial: counts, pytest numbers and runaway groups are unreliable) or "rows"
+    # (every process was seen, but not every interesting one was stored).
+    truncated_phase: str | None = None
     # Every own process this cycle, for runaway-group detection (not stored as-is).
     procs: list = field(default_factory=list)
     pytest_pids: set = field(default_factory=set)
+
+    @property
+    def truncated(self) -> bool:
+        return self.truncated_phase is not None
 
 
 @dataclass(frozen=True)
@@ -180,10 +189,11 @@ class FastMacWalker:
         except Exception:
             return None
 
-    def iter(self):
-        """Yield ``(pid, info)``; other users' processes get only identity fields."""
+    def iter(self, start_pid: int = 0):
+        """Yield ``(pid, info)`` in pid order from ``start_pid``, wrapping around; other
+        users' processes get only identity fields."""
         cext = self.cext
-        for pid in cext.pids():
+        for pid in rotate_from(sorted(cext.pids()), start_pid, key=lambda p: p):
             try:
                 k = cext.proc_kinfo_oneshot(pid)
             except Exception:
@@ -224,8 +234,17 @@ class ProcessSampler:
         uid: int | None = None,
         fast_path: bool = True,
         footprint_fn: Callable[[int], int | None] = footprint.phys_footprint,
+        budget_s: float | None = None,
+        mono_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.ps = psutil_mod
+        # Under heavy swapping every call can page-fault; on 2026-12-05 one walk took 202 s and
+        # the next never finished, so the host samples of the final minutes were never written.
+        self.budget_s = budget_s if budget_s and budget_s > 0 else None
+        self.mono_fn = mono_fn
+        # After a walk is cut short the next one starts where it stopped, so a sustained stall
+        # does not skip the same (highest, newest) pids every cycle.
+        self._resume_pid = 0
         self.footprint_fn = footprint_fn
         self.getpgid = getpgid
         self.min_cpu = min_cpu_percent
@@ -250,10 +269,14 @@ class ProcessSampler:
         self.walker_name = "fast-cext" if self.fast else "process_iter"
 
     def _entries(self):
+        start = self._resume_pid
         if self.fast is not None:
-            yield from self.fast.iter()
+            yield from self.fast.iter(start)
             return
-        for proc in self.ps.process_iter(_ATTRS, ad_value=None):
+        procs = self.ps.process_iter(_ATTRS, ad_value=None)
+        if start:
+            procs = rotate_from(sorted(procs, key=lambda p: p.pid), start, key=lambda p: p.pid)
+        for proc in procs:
             yield proc.pid, proc.info
 
     def sample(
@@ -266,6 +289,7 @@ class ProcessSampler:
     ) -> tuple[list[dict], ProcCycleStats]:
         self.cycle += 1
         stats = ProcCycleStats()
+        deadline = self.mono_fn() + self.budget_s if self.budget_s else None
         do_uss = self.cycle % self.uss_every_n == 0
         do_idle = self.cycle % self.idle_every_n == 0
         by_pgid = {j.pgid: j for j in jobs}
@@ -276,7 +300,12 @@ class ProcessSampler:
         python_children: list[int] = []  # ppids of non-pytest python processes
         parent: dict[int, int] = {}
         ctime_of: dict[int, float] = {}
+        last_pid = None
         for pid, info in self._entries():
+            if deadline is not None and self.mono_fn() > deadline:
+                stats.truncated_phase = "walk"
+                break
+            last_pid = pid
             stats.n_seen += 1
             ct = info.get("create_time")
             if pid is None or ct is None:
@@ -319,6 +348,10 @@ class ProcessSampler:
                 else:
                     python_children.append(info.get("ppid") or 0)
 
+        if stats.truncated_phase == "walk":
+            self._resume_pid = (last_pid + 1) if last_pid is not None else self._resume_pid
+        else:
+            self._resume_pid = 0
         stats.pytest_runs = len(pytest_pids)
         stats.pytest_pids = pytest_pids
         stats.pytest_workers = sum(1 for ppid in python_children if ppid in pytest_pids)
@@ -326,6 +359,9 @@ class ProcessSampler:
         rows: list[dict] = []
         live: set[tuple[int, int]] = set()
         for info, ident, pgid, fp in seen:
+            if deadline is not None and self.mono_fn() > deadline:
+                stats.truncated_phase = stats.truncated_phase or "rows"
+                break
             live.add(ident)
             pid, ctime_ns = ident
             ct_epoch = ctime_ns / 1e9
@@ -400,6 +436,9 @@ class ProcessSampler:
                     self._uss_denied.add(ident)  # macOS denies task_for_pid; don't retry
             rows.append(row)
 
+        if stats.truncated:
+            # `live` is incomplete: forgetting now would drop state for processes not reached.
+            return rows, stats
         # Forget identities that are gone (bounded memory over a week-long run).
         for ident in [k for k in self._prev_cpu if k not in live]:
             del self._prev_cpu[ident]
@@ -487,6 +526,14 @@ class ProcessSampler:
             return int(proc.memory_full_info().uss)
         except Exception:
             return None
+
+
+def rotate_from(items: list, start, *, key) -> list:
+    """``items`` (sorted by ``key``) starting at the first with ``key >= start``, wrapping."""
+    if not start:
+        return list(items)
+    i = next((n for n, it in enumerate(items) if key(it) >= start), len(items))
+    return list(items[i:]) + list(items[:i])
 
 
 def active_jobs_from_rows(rows) -> list[ActiveJob]:
