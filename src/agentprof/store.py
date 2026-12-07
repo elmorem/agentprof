@@ -312,14 +312,23 @@ class Store:
             pass
 
     # ------------------------------------------------------------------ writes
-    def insert_host_sample(self, row: dict) -> None:
+    def insert_host_sample(self, row: dict) -> int:
+        """Insert one host sample; returns its row id."""
         row = {**row, "host_id": row.get("host_id") or self.host_id}
-        self.conn.execute(
+        cur = self.conn.execute(
             _insert_sql("host_sample", HOST_SAMPLE_COLUMNS),
             tuple(
                 row.get(c) if c != "disk_busy_available" else int(row.get(c) or 0)
                 for c in HOST_SAMPLE_COLUMNS
             ),
+        )
+        return int(cur.lastrowid or 0)
+
+    def set_host_pytest(self, row_id: int, runs: int | None, workers: int | None) -> None:
+        """Fill in a committed host sample's pytest counts once the process walk is done."""
+        self.conn.execute(
+            "UPDATE host_sample SET pytest_runs = ?, pytest_workers = ? WHERE id = ?",
+            (runs, workers, row_id),
         )
 
     def insert_process_samples(self, rows: Iterable[dict]) -> int:

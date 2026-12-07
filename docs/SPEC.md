@@ -903,6 +903,10 @@ next never finished, so the final 18 minutes had no samples; ~55 GB also went un
    or worse, not only when a daemon's RSS passes `system_escalate_gb`: a daemon whose memory
    is compressed or swapped out has a small RSS. Still at most every 2 minutes; a `top` that
    does not finish in time is killed.
-4. Limit: the budget cannot interrupt one call that blocks (a page fault inside psutil, the
-   initial pid list, ingest or the host sample itself). Committing the host sample in its own
-   transaction before the walk would guarantee it survives; that is a follow-up.
+4. The budget cannot interrupt one call that blocks (a page fault inside psutil, the initial
+   pid list, ingest). So each cycle commits the host sample (and any gap lines) in its own
+   transaction first; ingest, the walk and the rest follow in a second transaction, which
+   also fills in the host row's `pytest_runs`/`pytest_workers` with an UPDATE. A walk that
+   blocks or fails can no longer cost the host sample; the price is one extra commit per
+   cycle. If the host sample itself fails, the cycle stops there ("host sample failed").
+   Still not covered: the host sample blocking (a few sysctl reads).

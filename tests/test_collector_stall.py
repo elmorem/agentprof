@@ -116,3 +116,69 @@ def test_memory_pressure_reaches_the_system_sampler():
         assert started == [1], "pressure warning escalates to top"
     finally:
         c.close()
+
+
+def test_host_sample_is_committed_before_the_process_walk():
+    import sqlite3
+
+    from agentprof import paths
+
+    c = _collector()
+    c.sysprocs.start_top = lambda: (_ for _ in ()).throw(OSError("no top in tests"))
+    real_sample = c.procs.sample
+    visible: list = []
+
+    def sample_and_peek(*a, **kw):
+        # Another connection sees only committed data: the host row must already be there.
+        other = sqlite3.connect(paths.db_path())
+        try:
+            visible.append(other.execute("SELECT count(*) FROM host_sample").fetchone()[0])
+        finally:
+            other.close()
+        return real_sample(*a, **kw)
+
+    c.procs.sample = sample_and_peek
+    try:
+        c.cycle()
+        assert visible == [1]
+    finally:
+        c.close()
+
+
+def test_host_sample_survives_a_failed_rest_of_cycle():
+    c = _collector()
+    c.sysprocs.start_top = lambda: (_ for _ in ()).throw(OSError("no top in tests"))
+
+    def boom(_rows):
+        raise RuntimeError("disk full")
+
+    assert c.store is not None
+    c.store.insert_process_samples = boom
+    try:
+        c.cycle()
+        assert _last(c, "SELECT count(*) FROM host_sample") == (1,)
+        assert _last(c, "SELECT pytest_runs FROM host_sample") == (None,), "update rolled back"
+        assert _last(c, "SELECT count(*) FROM collection_coverage") == (0,)
+        assert [m for _, m, _ in _logs(c, "service")][-1] == "cycle failed"
+        assert c.last_sample_utc is not None
+    finally:
+        c.close()
+
+
+def test_failed_host_sample_skips_the_cycle():
+    c = _collector()
+    walked: list = []
+    c.procs.sample = lambda *a, **kw: walked.append(1)
+
+    def boom(*_a, **_kw):
+        raise OSError("sysctl failed")
+
+    c.host.sample = boom
+    try:
+        c.cycle()
+        assert _last(c, "SELECT count(*) FROM host_sample") == (0,)
+        assert walked == [], "no host row (and no boot id): the rest of the cycle is skipped"
+        assert "host sample failed" in [m for _, m, _ in _logs(c, "service")]
+        assert c.last_sample_utc is None
+    finally:
+        c.close()

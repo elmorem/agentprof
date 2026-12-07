@@ -1,8 +1,11 @@
 """Collector daemon: the single writer (spec §A.1, §E.3, §H.6).
 
-Each cycle: clock pair + gap/drift check -> spool ingest -> host sample -> process sample
-(when due) -> Docker poll (when due, with backoff) -> self-measurement -> coverage row,
-all in one transaction. Prunes every ``prune_every_h`` hours.
+Each cycle: clock pair + gap/drift check -> host sample, committed on its own -> spool ingest
+-> process sample (when due) -> Docker poll (when due, with backoff) -> self-measurement ->
+coverage row, in a second transaction that also fills in the host row's pytest counts. The host
+sample goes first because it is the record that matters most when the machine is swapping hard,
+and the process walk is the step most likely to block then (SPEC §M.11). Prunes every
+``prune_every_h`` hours.
 
 Crash-loop guard: start times are recorded in ``collector-starts.json``; 5 starts within
 10 minutes make the collector write ``collector.disabled`` and exit 0. The LaunchAgent
@@ -214,9 +217,7 @@ class Collector:
         host_id = store.host_id
         cov: dict = {"ts_utc": pair.ts_utc, "mono_ns": pair.mono_ns}
 
-        # Ingest first so jobs that started in the last interval are attributable now.
-        self.ingester.scan()
-
+        # The host sample is committed before anything that can block on a swapping machine.
         store.begin()
         try:
             for g in gaps:
@@ -227,6 +228,24 @@ class Collector:
                     g,
                 )
             host_row = self.host.sample(pair.ts_utc, pair.mono_ns, host_id)
+            host_row_id = store.insert_host_sample(host_row)
+            store.commit()
+        except Exception as exc:
+            store.rollback()
+            self.selfmon.fail("cycle")
+            try:
+                store.log("error", "service", "host sample failed", {"error": repr(exc)[:300]})
+            except Exception:
+                pass
+            self._write_status(cov)
+            return
+        self.last_sample_utc = pair.ts_utc
+
+        # Ingest before the walk so jobs that started in the last interval are attributable now.
+        self.ingester.scan()
+
+        store.begin()
+        try:
             boot_id = host_row["boot_id"]
             proc_rows: list[dict] = []
 
@@ -240,8 +259,8 @@ class Collector:
                     proc_rows = rows
                     partial = pst.truncated_phase == "walk"
                     # A partial process list undercounts: absent, never a misleading low value.
-                    host_row["pytest_runs"] = None if partial else pst.pytest_runs
-                    host_row["pytest_workers"] = None if partial else pst.pytest_workers
+                    if not partial:
+                        store.set_host_pytest(host_row_id, pst.pytest_runs, pst.pytest_workers)
                     if pst.truncated:
                         cov["procs_truncated"] = pst.truncated_phase
                         self._log_truncated_walk(pst)
@@ -264,7 +283,6 @@ class Collector:
                         "error", "procs", "process sampling failed", {"error": repr(exc)[:200]}
                     )
 
-            store.insert_host_sample(host_row)
             store.insert_process_samples(proc_rows)
 
             if not self.cfg.collect.docker_enabled:
@@ -318,7 +336,6 @@ class Collector:
                 store.log("error", "service", "cycle failed", {"error": repr(exc)[:300]})
             except Exception:
                 pass
-        self.last_sample_utc = pair.ts_utc
         if self.cycles % INCIDENT_EVERY_CYCLES == 0:
             try:
                 incidents.materialize(store, self.cfg)
