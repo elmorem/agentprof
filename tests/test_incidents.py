@@ -289,3 +289,13 @@ def test_cpu_window_is_warm_at_the_materialize_boundary(store):
     # Starting detection mid-stretch still sees a full window of history before after_utc.
     found = incidents.detect(store.conn, cfg, after_utc=ts(T0 + 5 * 60))
     assert len(found) == 1 and found[0]["start_ts"] == ts(T0 + 5 * 61)
+
+
+def test_pattern_is_unknown_load_when_no_walk_completed(store):
+    # Under heavy swap every process walk may be cut short; the pytest counts are then NULL
+    # and the incident must not be labelled "many-processes" (a guess) or as low test load.
+    base = {"start_ts": "2026-12-05T10:27:00Z", "end_ts": "2026-12-05T11:17:00Z", "worst_ts": None}
+    inc = incidents.enrich(store.conn, {**base, "max_pytest_runs": None})
+    assert inc["pattern"] == "unknown-load"
+    inc = incidents.enrich(store.conn, {**base, "max_pytest_runs": 1})
+    assert inc["pattern"] == "many-processes"

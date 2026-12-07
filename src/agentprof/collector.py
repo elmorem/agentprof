@@ -1,11 +1,11 @@
 """Collector daemon: the single writer (spec §A.1, §E.3, §H.6).
 
-Each cycle: clock pair + gap/drift check -> host sample, committed on its own -> spool ingest
--> process sample (when due) -> Docker poll (when due, with backoff) -> self-measurement ->
-coverage row, in a second transaction that also fills in the host row's pytest counts. The host
-sample goes first because it is the record that matters most when the machine is swapping hard,
-and the process walk is the step most likely to block then (SPEC §M.11). Prunes every
-``prune_every_h`` hours.
+Each cycle: clock pair + gap/drift check -> transaction 1 (host sample, gap lines, a coverage
+row with the gaps) -> spool ingest (a transaction per file) -> process walk and root-process
+read (no transaction held) -> transaction 2 (process rows, pytest counts on the host row,
+runaways, Docker poll when due, disk watch, the rest of the coverage row). The host sample goes
+first because it matters most when the machine is swapping hard, and the walk is the step most
+likely to block then (SPEC §M.11). Prunes every ``prune_every_h`` hours.
 
 Crash-loop guard: start times are recorded in ``collector-starts.json``; 5 starts within
 10 minutes make the collector write ``collector.disabled`` and exit 0. The LaunchAgent
@@ -214,12 +214,15 @@ class Collector:
         t_start = clock.mono_now()
         self.cycles += 1
         gaps = self.drift.check(pair)
-        host_id = store.host_id
         cov: dict = {"ts_utc": pair.ts_utc, "mono_ns": pair.mono_ns}
 
-        # The host sample is committed before anything that can block on a swapping machine.
-        store.begin()
+        # Transaction 1: the host sample, gap lines and a coverage row holding the gaps, before
+        # anything that can block on a swapping machine. Transaction 2 completes the coverage
+        # row; one left with cycle_ms NULL marks a cycle that did not finish.
+        host_row: dict | None = None
+        host_row_id = cov_id = 0
         try:
+            store.begin()
             for g in gaps:
                 store.log(
                     "info" if g["kind"] == "gap" else "warn",
@@ -227,9 +230,13 @@ class Collector:
                     "sampling gap" if g["kind"] == "gap" else "clock_adjustment",
                     g,
                 )
-            host_row = self.host.sample(pair.ts_utc, pair.mono_ns, host_id)
-            host_row_id = store.insert_host_sample(host_row)
+            row = self.host.sample(pair.ts_utc, pair.mono_ns, store.host_id)
+            host_row_id = store.insert_host_sample(row)
+            cov["gaps_json"] = json.dumps(gaps) if gaps else None
+            cov_id = store.insert_coverage(cov)
             store.commit()
+            host_row = row
+            self.last_sample_utc = pair.ts_utc
         except Exception as exc:
             store.rollback()
             self.selfmon.fail("cycle")
@@ -237,26 +244,77 @@ class Collector:
                 store.log("error", "service", "host sample failed", {"error": repr(exc)[:300]})
             except Exception:
                 pass
-            self._write_status(cov)
-            return
-        self.last_sample_utc = pair.ts_utc
 
-        # Ingest before the walk so jobs that started in the last interval are attributable now.
+        # Between the transactions: each spool file is ingested in its own transaction.
+        # Before the walk, so jobs that started in the last interval are attributable now.
         self.ingester.scan()
 
-        store.begin()
-        try:
-            boot_id = host_row["boot_id"]
-            proc_rows: list[dict] = []
+        if host_row is not None:
+            self._finish_cycle(pair, t_start, host_row, host_row_id, cov_id, cov)
+        if self.cycles % INCIDENT_EVERY_CYCLES == 0:
+            try:
+                incidents.materialize(store, self.cfg)
+            except Exception as exc:
+                store.log("error", "incidents", "materialize failed", {"error": repr(exc)[:200]})
+        self._maybe_prune(pair.mono_ns)
+        self._write_status(cov)
 
-            if pair.mono_ns >= self.next_proc_mono:
-                self.next_proc_mono = pair.mono_ns + int(self.cfg.collect.proc_interval_s * 1e9)
-                jobs = active_jobs_from_rows(store.active_jobs())
-                try:
-                    t_proc = clock.mono_now()
-                    rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
-                    cov["proc_ms"] = int((clock.mono_now() - t_proc) / 1e6)
+    def _read_processes(self, pair, host_row: dict) -> tuple:
+        """The process walk and the root-process read, taken before transaction 2 opens so a
+        slow walk does not hold the database write lock. Returns ``(pst, rows, sys, error,
+        proc_ms)``: ``sys`` is None when not due, else ``(rows, recs, ok)``."""
+        assert self.store is not None
+        host_id, boot_id = self.store.host_id, host_row["boot_id"]
+        try:
+            jobs = active_jobs_from_rows(self.store.active_jobs())
+            t_proc = clock.mono_now()
+            rows, pst = self.procs.sample(pair.ts_utc, pair.mono_ns, host_id, boot_id, jobs)
+            proc_ms = int((clock.mono_now() - t_proc) / 1e6)
+        except Exception as exc:
+            return None, [], None, exc, None
+        sys_result = None
+        if self.sysprocs.due(pair.mono_ns):
+            failures_before = self.sysprocs.failures
+            pressure = (host_row.get("os_pressure_level") or 0) >= 2
+            try:
+                srows, recs = self.sysprocs.sample(
+                    pair.ts_utc,
+                    pair.mono_ns,
+                    clock.parse_utc(pair.ts_utc),
+                    host_id,
+                    boot_id,
+                    pressure=pressure,
+                )
+                # The sampler returns nothing (rather than raising) when ps fails; an empty
+                # sample then would look like every watched daemon vanished.
+                sys_result = (srows, recs, self.sysprocs.failures == failures_before)
+            except Exception as exc:
+                sys_result = ([], [], exc)
+        return pst, rows, sys_result, None, proc_ms
+
+    def _finish_cycle(
+        self, pair, t_start: int, host_row: dict, host_row_id: int, cov_id: int, cov: dict
+    ) -> None:
+        assert self.store is not None
+        store = self.store
+        boot_id = host_row["boot_id"]
+        read = None
+        if pair.mono_ns >= self.next_proc_mono:
+            self.next_proc_mono = pair.mono_ns + int(self.cfg.collect.proc_interval_s * 1e9)
+            read = self._read_processes(pair, host_row)
+        try:
+            store.begin()
+            proc_rows: list[dict] = []
+            if read is not None:
+                pst, rows, sys_result, error, proc_ms = read
+                if error is not None:
+                    self.selfmon.fail("procs")
+                    store.log(
+                        "error", "procs", "process sampling failed", {"error": repr(error)[:200]}
+                    )
+                else:
                     proc_rows = rows
+                    cov["proc_ms"] = proc_ms
                     partial = pst.truncated_phase == "walk"
                     # A partial process list undercounts: absent, never a misleading low value.
                     if not partial:
@@ -264,10 +322,7 @@ class Collector:
                     if pst.truncated:
                         cov["procs_truncated"] = pst.truncated_phase
                         self._log_truncated_walk(pst)
-                    pressure = (host_row.get("os_pressure_level") or 0) >= 2
-                    sys_recs = self._sample_system(
-                        pair, host_id, boot_id, proc_rows, pressure=pressure
-                    )
+                    sys_recs = self._record_system(pair.ts_utc, sys_result, proc_rows)
                     if not partial:
                         # Groups whose members were not reached would look ended or split.
                         self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
@@ -276,11 +331,6 @@ class Collector:
                         n_procs_interesting=pst.n_interesting,
                         uss_attempted=pst.uss_attempted,
                         uss_success=pst.uss_success,
-                    )
-                except Exception as exc:
-                    self.selfmon.fail("procs")
-                    store.log(
-                        "error", "procs", "process sampling failed", {"error": repr(exc)[:200]}
                     )
 
             store.insert_process_samples(proc_rows)
@@ -291,7 +341,7 @@ class Collector:
                 cov["docker_skipped"] = "backoff" if self.docker.failures else "not_due"
             else:
                 t_dock = clock.mono_now()
-                rows = self.docker.sample(pair.ts_utc, pair.mono_ns, host_id)
+                rows = self.docker.sample(pair.ts_utc, pair.mono_ns, store.host_id)
                 cov["docker_ms"] = int((clock.mono_now() - t_dock) / 1e6)
                 cov["docker_ok"] = 1 if rows is not None else 0
                 if rows:
@@ -314,9 +364,8 @@ class Collector:
                 cycle_ms=int((clock.mono_now() - t_start) / 1e6),
                 self_cpu_percent_since_start=cpu,
                 self_rss_u64=rss,
-                gaps_json=json.dumps(gaps) if gaps else None,
             )
-            store.insert_coverage(cov)
+            store.update_coverage(cov_id, cov)
             store.commit()
             self.watch.commit()
             self.disk.commit()
@@ -336,13 +385,6 @@ class Collector:
                 store.log("error", "service", "cycle failed", {"error": repr(exc)[:300]})
             except Exception:
                 pass
-        if self.cycles % INCIDENT_EVERY_CYCLES == 0:
-            try:
-                incidents.materialize(store, self.cfg)
-            except Exception as exc:
-                store.log("error", "incidents", "materialize failed", {"error": repr(exc)[:200]})
-        self._maybe_prune(pair.mono_ns)
-        self._write_status(cov)
 
     def _log_truncated_walk(self, pst) -> None:
         """A process walk hit its time budget; every cut is in collection_coverage, and the
@@ -359,34 +401,22 @@ class Collector:
                  "phase": pst.truncated_phase, "seen": pst.n_seen, "stored": pst.n_stored},
             )  # fmt: skip
 
-    def _sample_system(
-        self, pair, host_id: str, boot_id: int, proc_rows: list[dict], *, pressure: bool = False
-    ) -> list:
-        """Other users' processes (root daemons) when due; rows are appended to proc_rows."""
-        if not self.sysprocs.due(pair.mono_ns):
+    def _record_system(self, ts_utc: str, sys_result, proc_rows: list[dict]) -> list:
+        """Store and watch the root-process read taken by :meth:`_read_processes`; runs inside
+        transaction 2. Rows are appended to proc_rows; returns records for runaway tracking."""
+        if sys_result is None:
             return []
-        failures_before = self.sysprocs.failures
-        try:
-            rows, recs = self.sysprocs.sample(
-                pair.ts_utc,
-                pair.mono_ns,
-                clock.parse_utc(pair.ts_utc),
-                host_id,
-                boot_id,
-                pressure=pressure,
-            )
-        except Exception as exc:
+        rows, recs, ok = sys_result
+        if isinstance(ok, Exception):
             self.selfmon.fail("sysprocs")
             assert self.store is not None
             self.store.log(
-                "error", "sysprocs", "system process sampling failed", {"error": repr(exc)[:200]}
+                "error", "sysprocs", "system process sampling failed", {"error": repr(ok)[:200]}
             )
             return []
         proc_rows.extend(rows)
-        # The sampler returns nothing (rather than raising) when ps fails; an empty sample then
-        # would look like every watched daemon vanished and clear its warning.
-        if self.sysprocs.failures == failures_before:
-            self._watch_daemons(pair.ts_utc, recs)
+        if ok:
+            self._watch_daemons(ts_utc, recs)
         return recs
 
     def _watch_daemons(self, ts_utc: str, recs) -> None:

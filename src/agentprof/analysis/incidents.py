@@ -241,7 +241,11 @@ def enrich(conn: sqlite3.Connection, inc: dict) -> dict:
         inc["pattern"] = "runaway-spike"
     elif "leak" in kinds:
         inc["pattern"] = "runaway-leak"
-    elif (inc.get("max_pytest_runs") or 0) >= TEST_LOAD_RUNS:
+    elif inc.get("max_pytest_runs") is None:
+        # No complete process walk in the window (each was cut short under swap, or failed):
+        # the test load is unknown, not low.
+        inc["pattern"] = "unknown-load"
+    elif inc["max_pytest_runs"] >= TEST_LOAD_RUNS:
         inc["pattern"] = "test-load"
     else:
         inc["pattern"] = "many-processes"

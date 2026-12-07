@@ -904,9 +904,20 @@ next never finished, so the final 18 minutes had no samples; ~55 GB also went un
    is compressed or swapped out has a small RSS. Still at most every 2 minutes; a `top` that
    does not finish in time is killed.
 4. The budget cannot interrupt one call that blocks (a page fault inside psutil, the initial
-   pid list, ingest). So each cycle commits the host sample (and any gap lines) in its own
-   transaction first; ingest, the walk and the rest follow in a second transaction, which
-   also fills in the host row's `pytest_runs`/`pytest_workers` with an UPDATE. A walk that
-   blocks or fails can no longer cost the host sample; the price is one extra commit per
-   cycle. If the host sample itself fails, the cycle stops there ("host sample failed").
-   Still not covered: the host sample blocking (a few sysctl reads).
+   pid list). So a cycle is now:
+   - **transaction 1**: gap lines, the host sample, and a coverage row holding the gaps;
+   - spool ingest, each file in its own transaction;
+   - the process walk and the root-process `ps` read, with **no transaction open**, so a slow
+     walk never holds the write lock;
+   - **transaction 2**: process rows, runaways, Docker poll when due, disk watch, the host
+     row's `pytest_runs`/`pytest_workers` (UPDATE) and the rest of the coverage row (UPDATE).
+
+   A walk that blocks or fails can no longer cost the host sample or the gap record. Meanings:
+   `collection_coverage.cycle_ms` NULL = that cycle's second half did not finish;
+   `host_sample.pytest_runs`/`pytest_workers` NULL = not measured (walk cut short, failed or
+   still running; a reader can see NULL on the newest row for the length of a walk). An
+   incident whose window has no pytest count at all gets the pattern `unknown-load`, not
+   `many-processes`. If the host sample fails, sampling stops for that cycle ("host sample
+   failed") but ingest, incidents and pruning still run. Cost: one extra commit per cycle
+   (~70 MB/day of WAL, small next to the ~12 GB/day already written). Still not covered: the
+   host sample itself blocking (a few sysctl reads).

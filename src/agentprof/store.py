@@ -355,10 +355,20 @@ class Store:
             self.conn.executemany(_insert_sql("container_sample", CONTAINER_SAMPLE_COLUMNS), data)
         return len(data)
 
-    def insert_coverage(self, row: dict) -> None:
-        self.conn.execute(
+    def insert_coverage(self, row: dict) -> int:
+        """Insert a coverage row; returns its rowid."""
+        cur = self.conn.execute(
             _insert_sql("collection_coverage", COVERAGE_COLUMNS),
             tuple(row.get(c) for c in COVERAGE_COLUMNS),
+        )
+        return int(cur.lastrowid or 0)
+
+    def update_coverage(self, row_id: int, row: dict) -> None:
+        """Complete a coverage row written earlier in the cycle (its time and gaps stay)."""
+        cols = [c for c in COVERAGE_COLUMNS if c not in ("ts_utc", "mono_ns", "gaps_json")]
+        self.conn.execute(
+            f"UPDATE collection_coverage SET {', '.join(f'{c} = ?' for c in cols)} WHERE rowid = ?",
+            (*(row.get(c) for c in cols), row_id),
         )
 
     def upsert_runaways(self, rows: Iterable[dict]) -> int:
