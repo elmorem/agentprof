@@ -450,6 +450,16 @@ class ProcessSampler:
             del self._argv[ident]
         return rows, stats
 
+    def cmdline_of(self, pid: int) -> list[str] | None:
+        """A process's argv, read now (not cached). For pile-up labels, which keep only the
+        command words; never stored as-is."""
+        try:
+            if self.fast is not None:
+                return list(self.fast.cext.proc_cmdline(pid)) or None
+            return self.ps.Process(pid).cmdline() or None
+        except Exception:
+            return None
+
     def _python_argv(self, pid: int, ident: tuple[int, int]) -> str | None:
         """Joined argv of a Python process, cached per identity. Used only for the pytest
         pattern test; never stored."""

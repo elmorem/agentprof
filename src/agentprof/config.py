@@ -125,6 +125,27 @@ class WatchConfig:
 
 
 @dataclass
+class PileupConfig:
+    """Early warning for many copies of one program (see ``sampler/pileup.py``).
+
+    A name's baseline is the lowest of its per-minute peak counts over ``window_min``. A pile-up
+    is at least ``growth`` more than that, at least ``growth`` copies older than ``min_age_s``,
+    the extra copies averaging ``min_copy_mb`` and together ``min_total_gb``. Another notice
+    follows each time the count grows by ``renotify_factor``. Invalid values fall back to the
+    defaults.
+    """
+
+    enabled: bool = True
+    growth: int = 30
+    min_age_s: float = 180.0  # at least `growth` copies this old: stuck ones do not end
+    min_copy_mb: float = 100.0  # extra copies must average this much (not shells or helpers)
+    min_total_gb: float = 2.0
+    window_min: float = 30.0
+    renotify_factor: float = 1.5
+    notify: bool = True
+
+
+@dataclass
 class DiskConfig:
     """Free-space lines for the data volume (see ``sampler/diskwatch.py`` and ``cleanup.py``).
 
@@ -188,6 +209,7 @@ class Config:
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
     runaway: RunawayConfig = field(default_factory=RunawayConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
+    pileup: PileupConfig = field(default_factory=PileupConfig)
     disk: DiskConfig = field(default_factory=DiskConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
@@ -256,6 +278,7 @@ def load(path: Path | None = None) -> Config:
             "limiter",
             "runaway",
             "watch",
+            "pileup",
             "disk",
             "offload",
             "discovery",
@@ -276,6 +299,7 @@ def load(path: Path | None = None) -> Config:
             except ValueError:
                 pass
     _validate_watch(cfg.watch)
+    _validate_pileup(cfg.pileup)
     _validate_disk(cfg.disk)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
@@ -303,6 +327,28 @@ def _validate_watch(w: WatchConfig) -> None:
         w.clear_ratio = default.clear_ratio
     if not isinstance(w.notify, bool):
         w.notify = default.notify
+
+
+def _validate_pileup(p: PileupConfig) -> None:
+    """Fail closed to defaults: a typo in [pileup] must not stop the collector starting."""
+    default = PileupConfig()
+    for name in ("enabled", "notify"):
+        if not isinstance(getattr(p, name), bool):
+            setattr(p, name, getattr(default, name))
+    if _is_num(p.growth) and p.growth >= 5 and float(p.growth).is_integer():
+        p.growth = int(p.growth)
+    else:
+        p.growth = default.growth
+    if not _is_num(p.min_age_s) or p.min_age_s < 0:
+        p.min_age_s = default.min_age_s
+    if not _is_num(p.min_copy_mb) or p.min_copy_mb < 0:
+        p.min_copy_mb = default.min_copy_mb
+    if not _is_num(p.min_total_gb) or p.min_total_gb < 0:
+        p.min_total_gb = default.min_total_gb
+    if not _is_num(p.window_min) or not 2 <= p.window_min <= 24 * 60:
+        p.window_min = default.window_min
+    if not _is_num(p.renotify_factor) or p.renotify_factor <= 1:
+        p.renotify_factor = default.renotify_factor
 
 
 def _validate_disk(d: DiskConfig) -> None:
@@ -388,6 +434,17 @@ daemons = { fseventsd = 3.0 }  # name -> warning size in GB (replaces the whole 
 renotify_step_gb = 2.0       # warn again for every further 2 GB of growth
 clear_ratio = 0.8            # the warning clears below 80% of the line
 notify = true                # macOS notification on each warning (log + status regardless)
+
+[pileup]
+# Early warning for many copies of one program (Azure CLI calls that never finished: ~300 at once,
+# 68 GB of swap, 2026-12-05 and 2026-12-07). Baseline = lowest count over the window.
+growth = 30                  # warn at this many more processes than the baseline ...
+min_age_s = 180              #   ... with at least that many older than this (stuck ones never end)
+min_copy_mb = 100            #   ... the extra copies averaging this much
+min_total_gb = 2.0           #   ... and using at least this much together
+window_min = 30              # how far back the baseline looks
+renotify_factor = 1.5        # warn again each time the pile grows by this factor
+notify = true                # macOS notification with the commands involved
 
 [disk]
 # Free space on the data volume (the disk filled to 98% on 2026-12-04 and Docker stopped).

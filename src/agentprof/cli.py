@@ -164,6 +164,11 @@ def cmd_status(a) -> int:
     print(f"  spool backlog: {st['spool_backlog_files']} file(s)")
     for line in _watch_lines(c.get("watch") or {}):
         print(line)
+    for p in c.get("pileups") or []:
+        print(
+            f"  pile-up: {p.get('count')} {p.get('name')} processes (usually {p.get('baseline')}) "
+            f"since {p.get('since_utc')}; commands in the collector log (component pileup)"
+        )
     if c.get("disk"):
         print(_disk_line(c["disk"]))
     return 0

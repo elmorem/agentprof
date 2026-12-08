@@ -921,3 +921,47 @@ next never finished, so the final 18 minutes had no samples; ~55 GB also went un
    failed") but ingest, incidents and pruning still run. Cost: one extra commit per cycle
    (~70 MB/day of WAL, small next to the ~12 GB/day already written). Still not covered: the
    host sample itself blocking (a few sysctl reads).
+
+### M.12 Pile-ups: many copies of one program (2026-12-07)
+
+On 2026-12-05 (10:20-11:10 UTC, then the panic at 11:37) and again on 2026-12-07 (01:30-02:39 UTC)
+Azure CLI processes stopped finishing: about five new ones started every minute and none ended,
+until ~300 were alive (~376 MB each, swap at 68 GB). Each copy was small, so runaway detection
+(one process tree growing) never fired; process rows said only `Python` (`az` runs on Homebrew's
+Python 3.13), and finding the program took an hour.
+
+1. On every walk the collector counts the user's own processes by name (`sampler/pileup.py`).
+   A name's **baseline** is the lowest of its per-minute peak counts over the last
+   `pileup.window_min` minutes (30), so a steady crowd (one MCP helper per session) is its own
+   baseline and a dip of a few seconds does not pin it low. A name first seen after the
+   collector's first walk had 0 before it; a crowd already there at start is its own baseline,
+   and no warning is raised in the first `window_min / 3` minutes after a start.
+2. A **pile-up** needs: at least `growth` (30) more copies than the baseline; at least `growth`
+   copies older than `min_age_s` (180 s: stuck copies are ones that do not end, so build and test
+   fan-outs never count); the extra copies averaging at least `min_copy_mb` (100 MB) and
+   together at least `min_total_gb` (2 GB) of footprint (else RSS). It logs `warn` "process
+   pile-up" (component `pileup`), posts a notification (`pileup.notify`) and appears as a
+   `pile-up:` line in `agentprof status`. Detail: name, count, baseline, total bytes, since, the
+   top three **command labels** with counts, and the top three parent names.
+3. When it fires the baseline is **frozen**: a pile that stops growing never becomes the new
+   normal. `warn` "process pile-up still growing" follows each time the count reaches
+   `renotify_factor` (1.5) times the last alerted count; `info` "process pile-up cleared" once it
+   has stayed within `growth / 2` of the frozen baseline for 6 complete walks. The same name
+   does not warn again for `window_min` unless it passes its previous peak.
+4. A walk cut short (`procs_truncated = walk`) undercounts: it can raise `warn`/`worse`, but never
+   updates a baseline or clears.
+5. **Command labels** keep command words, never values: the program name; for interpreters the
+   `-m module` (Python) or the script's file name, both validated, and `-c`/`-e` code dropped
+   (also inside flag clusters such as `-lc`); subcommand words only for programs that have them
+   (az, git, gh, docker, kubectl, npm, uv, cargo, brew, dotnet, make, terraform, ...), lowercase,
+   at most four, stopping at the first option, path, value or token shape (`redact.py`). Labels
+   come from the argv of at most 50 copies read in 200 ms (their pages may be swapped out); a
+   label shared by fewer than 3 copies or 10% of those read is folded into the name. With
+   `privacy.argv_level = "none"` the label is the name only. Argv itself is never stored, and
+   `agentprof export` drops the labels (keeps the counts).
+6. `observe` changes state before its events are stored; the collector calls `commit()` after
+   transaction 2 commits and `rollback()` if it did not (or if the watch itself failed), so a
+   lost warning is raised again.
+7. Replaying 2026-12-07's rows: the first warning would have fired at 01:46 UTC (46 copies,
+   ~18 GB), 53 minutes before macOS's memory killer ended them, followed by "still growing" at
+   70, 109, 164 and 246 copies and no flapping.
