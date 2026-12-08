@@ -128,13 +128,17 @@ class WatchConfig:
 class PileupConfig:
     """Early warning for many copies of one program (see ``sampler/pileup.py``).
 
-    A name's baseline is its lowest process count over ``window_min``; a pile-up is at least
-    ``growth`` more than that, together using at least ``min_total_gb``. Another notice follows
-    each time the count grows by ``renotify_factor``. Invalid values fall back to the defaults.
+    A name's baseline is the lowest of its per-minute peak counts over ``window_min``. A pile-up
+    is at least ``growth`` more than that, at least ``growth`` copies older than ``min_age_s``,
+    the extra copies averaging ``min_copy_mb`` and together ``min_total_gb``. Another notice
+    follows each time the count grows by ``renotify_factor``. Invalid values fall back to the
+    defaults.
     """
 
     enabled: bool = True
     growth: int = 30
+    min_age_s: float = 180.0  # at least `growth` copies this old: stuck ones do not end
+    min_copy_mb: float = 100.0  # extra copies must average this much (not shells or helpers)
     min_total_gb: float = 2.0
     window_min: float = 30.0
     renotify_factor: float = 1.5
@@ -331,8 +335,14 @@ def _validate_pileup(p: PileupConfig) -> None:
     for name in ("enabled", "notify"):
         if not isinstance(getattr(p, name), bool):
             setattr(p, name, getattr(default, name))
-    if not isinstance(p.growth, int) or isinstance(p.growth, bool) or p.growth < 5:
+    if _is_num(p.growth) and p.growth >= 5 and float(p.growth).is_integer():
+        p.growth = int(p.growth)
+    else:
         p.growth = default.growth
+    if not _is_num(p.min_age_s) or p.min_age_s < 0:
+        p.min_age_s = default.min_age_s
+    if not _is_num(p.min_copy_mb) or p.min_copy_mb < 0:
+        p.min_copy_mb = default.min_copy_mb
     if not _is_num(p.min_total_gb) or p.min_total_gb < 0:
         p.min_total_gb = default.min_total_gb
     if not _is_num(p.window_min) or not 2 <= p.window_min <= 24 * 60:
@@ -429,7 +439,9 @@ notify = true                # macOS notification on each warning (log + status 
 # Early warning for many copies of one program (Azure CLI calls that never finished: ~300 at once,
 # 68 GB of swap, 2026-12-05 and 2026-12-07). Baseline = lowest count over the window.
 growth = 30                  # warn at this many more processes than the baseline ...
-min_total_gb = 2.0           #   ... using at least this much together
+min_age_s = 180              #   ... with at least that many older than this (stuck ones never end)
+min_copy_mb = 100            #   ... the extra copies averaging this much
+min_total_gb = 2.0           #   ... and using at least this much together
 window_min = 30              # how far back the baseline looks
 renotify_factor = 1.5        # warn again each time the pile grows by this factor
 notify = true                # macOS notification with the commands involved

@@ -55,6 +55,20 @@ def _scrub_db(src: Path, dest: Path) -> None:
             "UPDATE job_event SET detail_json=? WHERE id=?",
             (json.dumps(redact_detail(detail), sort_keys=True), r["id"]),
         )
+    # Pile-up warnings name the commands involved (command words only); an export keeps the
+    # counts and drops the words.
+    for r in d.execute(
+        "SELECT id, detail_json FROM collector_log WHERE component='pileup' AND detail_json IS NOT NULL"
+    ).fetchall():
+        try:
+            detail = json.loads(r["detail_json"])
+        except ValueError:
+            detail = {}
+        detail.pop("commands", None)
+        d.execute(
+            "UPDATE collector_log SET detail_json=? WHERE id=?",
+            (json.dumps(detail, sort_keys=True), r["id"]),
+        )
     d.execute("DELETE FROM ingest_state")
     d.commit()
     d.execute("PRAGMA journal_mode=DELETE")

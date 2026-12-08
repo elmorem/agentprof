@@ -32,6 +32,7 @@ from agentprof.sampler.daemonwatch import DaemonWatch
 from agentprof.sampler.diskwatch import DiskWatch, read_disk
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
+from agentprof.sampler.pileup import LOG_KEYS as PILEUP_LOG_KEYS
 from agentprof.sampler.pileup import PileupWatch
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
 from agentprof.sampler.runaway import RunawayTracker, psutil_label
@@ -110,7 +111,11 @@ class Collector:
         self.selfmon = SelfMonitor()
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
         self.watch = DaemonWatch(cfg.watch, floor_mb=c.interesting.min_rss_mb)
-        self.pileup = PileupWatch(cfg.pileup, lambda pid: self.procs.cmdline_of(pid))
+        self.pileup = PileupWatch(
+            cfg.pileup,
+            lambda pid: self.procs.cmdline_of(pid),
+            labels=cfg.privacy.argv_level != "none",
+        )
         self.notify_fn = notify_macos if cfg.watch.notify else None
         self.pileup_notify_fn = notify_macos if cfg.pileup.notify else None
         self.pending_notes: list[Note] = []
@@ -330,7 +335,8 @@ class Collector:
                     if not partial:
                         # Groups whose members were not reached would look ended or split.
                         self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
-                        self._watch_pileups(pair, pst)
+                    # A partial walk undercounts: it may still raise a pile-up, never clear one.
+                    self._watch_pileups(pair, pst, partial=partial)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -375,6 +381,7 @@ class Collector:
             store.update_coverage(cov_id, cov)
             store.commit()
             self.watch.commit()
+            self.pileup.commit()
             self.disk.commit()
             self._deferred_logs.clear()
             self._send_notes()
@@ -382,6 +389,7 @@ class Collector:
         except Exception as exc:
             store.rollback()
             self.watch.rollback()
+            self.pileup.rollback()
             self.disk.rollback()
             self.pending_notes.clear()
             self._pending_cleanup = None
@@ -454,34 +462,25 @@ class Collector:
             self.selfmon.fail("watch")
             self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
 
-    def _watch_pileups(self, pair, pst) -> None:
-        """Many copies of one program; runs inside the cycle transaction, complete walks only."""
+    def _watch_pileups(self, pair, pst, *, partial: bool = False) -> None:
+        """Many copies of one program; runs inside the cycle transaction."""
         assert self.store is not None
         if not self.cfg.pileup.enabled:
             return
         try:
-            for e in self.pileup.observe(pair.ts_utc, pair.mono_ns / 1e9, pst.procs):
+            for e in self.pileup.observe(
+                pair.ts_utc, pair.mono_ns / 1e9, pst.procs, partial=partial
+            ):
                 self.store.log(
                     "info" if e["kind"] == "clear" else "warn",
                     "pileup",
                     e["log_message"],
-                    {
-                        k: e[k]
-                        for k in (
-                            "kind",
-                            "name",
-                            "count",
-                            "baseline",
-                            "total_u64",
-                            "since_utc",
-                            "commands",
-                            "parents",
-                        )
-                    },
+                    {k: e[k] for k in PILEUP_LOG_KEYS},
                 )
                 if e["kind"] != "clear" and self.pileup_notify_fn is not None:
                     self.pending_notes.append(Note(e["title"], e["message"], self.pileup_notify_fn))
         except Exception as exc:
+            self.pileup.rollback()  # no half-updated alert state without its events
             self.selfmon.fail("pileup")
             self.store.log("error", "pileup", "pile-up watch failed", {"error": repr(exc)[:200]})
 
@@ -696,6 +695,7 @@ class Collector:
             "self_rss_u64": cov.get("self_rss_u64"),
             "last_cycle_ms": cov.get("cycle_ms"),
             "watch": self.watch.snapshot(),
+            "pileups": self.pileup.snapshot(),
             "disk": (
                 {
                     **self.disk.snapshot(),
