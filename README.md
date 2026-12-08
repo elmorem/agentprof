@@ -176,6 +176,13 @@ renotify_step_gb = 2.0   # notify again for every further 2 GB of growth
 clear_ratio = 0.8        # the warning clears below 80% of the line
 notify = true            # macOS notification; log + `status` line regardless
 
+[pileup]
+growth = 30              # warn when a program has this many more processes than its baseline ...
+min_total_gb = 2.0       #   ... using at least this much together
+window_min = 30          # baseline = its lowest count over this many minutes
+renotify_factor = 1.5    # warn again each time the pile grows by this factor
+notify = true
+
 [disk]
 warn_gb = 100.0          # free space under this: warning + notification
 clean_gb = 50.0          # under this: the collector starts `agentprof cleanup --auto` (caches)
@@ -294,6 +301,10 @@ run-up to the next one, the collector records:
   `watch` warning in the collector log, a `watch:` line in `agentprof status`, and a macOS
   notification. On 2026-11-18 `fseventsd` grew from 1.4 GB to 7.5 GB over 21 hours before the
   restart; this line would have fired at 01:19 UTC, about 16 hours earlier.
+* pile-ups (`[pileup]`): many copies of one program, such as ~300 Azure CLI calls that never
+  finished (2026-12-05, before the panic, and 2026-12-07). A `pileup` warning names the commands
+  (`Python -m azure.cli monitor log-analytics query`, never argument values) and their parents,
+  with a macOS notification. On 2026-12-07 it would have fired 56 minutes before the memory killer.
 
 `agentprof incidents` lists them (`--days N`, `--since ISO`, `--json`); reports show them in
 section 6c. Reports then include **"Before each restart"**: the last 15 minutes of the previous boot

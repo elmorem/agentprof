@@ -921,3 +921,32 @@ next never finished, so the final 18 minutes had no samples; ~55 GB also went un
    failed") but ingest, incidents and pruning still run. Cost: one extra commit per cycle
    (~70 MB/day of WAL, small next to the ~12 GB/day already written). Still not covered: the
    host sample itself blocking (a few sysctl reads).
+
+### M.12 Pile-ups: many copies of one program (2026-12-07)
+
+On 2026-12-05 (10:20-11:10 UTC, then the panic at 11:37) and again on 2026-12-07 (01:30-02:39 UTC)
+Azure CLI processes stopped finishing: about five new ones started every minute and none ended,
+until ~300 were alive (~376 MB each, swap at 68 GB). Each copy was small, so runaway detection
+(one process tree growing) never fired; process rows said only `Python` (`az` runs on Homebrew's
+Python 3.13), and finding the program took an hour.
+
+1. On every complete walk (`procs_truncated` not `walk`) the collector counts the user's own
+   processes by name (`sampler/pileup.py`). A name's **baseline** is its lowest count over the last
+   `pileup.window_min` minutes (30), kept as one minimum per minute; a name first seen after the
+   collector's first walk had 0 before it. A large steady crowd (one MCP helper per session) is its
+   own baseline and never alerts; after a collector restart a crowd already present is too.
+2. A **pile-up** is a count at least `pileup.growth` (30) above the baseline whose copies together
+   reach `pileup.min_total_gb` (2 GB of footprint, else RSS). It logs `warn` "process pile-up"
+   (component `pileup`) and posts a notification (`pileup.notify`). Detail: name, count, baseline,
+   total bytes, since, the top three **command labels** and the top three parent names.
+3. A command label is the program name, `-m module` or the script's file name, and up to four
+   following words that look like (sub)command names (`Python -m azure.cli monitor log-analytics
+   query`). For non-interpreters it stops at the first option, and every label stops at the first
+   path, URL, value or long token: option values and search terms can hold secrets. Labels come
+   from the argv of up to 400 copies, read only when an event fires; argv itself is never stored.
+4. Another `warn` ("process pile-up still growing") follows each time the count reaches
+   `pileup.renotify_factor` (1.5) times the last alerted count; `info` "process pile-up cleared"
+   once it has stayed within `growth / 2` of the baseline for 6 consecutive walks.
+5. Replaying 2026-12-07's rows: the first warning would have fired at 01:43 UTC (37 copies,
+   ~15 GB), 56 minutes before macOS's memory killer ended them.
+

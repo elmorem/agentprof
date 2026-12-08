@@ -32,6 +32,7 @@ from agentprof.sampler.daemonwatch import DaemonWatch
 from agentprof.sampler.diskwatch import DiskWatch, read_disk
 from agentprof.sampler.docker import DockerSampler
 from agentprof.sampler.host import HostSampler
+from agentprof.sampler.pileup import PileupWatch
 from agentprof.sampler.procs import ProcessSampler, active_jobs_from_rows
 from agentprof.sampler.runaway import RunawayTracker, psutil_label
 from agentprof.sampler.selfmon import SelfMonitor
@@ -109,7 +110,9 @@ class Collector:
         self.selfmon = SelfMonitor()
         self.runaway = RunawayTracker(cfg.runaway, label_fn=psutil_label)
         self.watch = DaemonWatch(cfg.watch, floor_mb=c.interesting.min_rss_mb)
+        self.pileup = PileupWatch(cfg.pileup, lambda pid: self.procs.cmdline_of(pid))
         self.notify_fn = notify_macos if cfg.watch.notify else None
+        self.pileup_notify_fn = notify_macos if cfg.pileup.notify else None
         self.pending_notes: list[Note] = []
         self.disk = DiskWatch(cfg.disk)
         self.disk_notify_fn = notify_macos if cfg.disk.notify else None
@@ -327,6 +330,7 @@ class Collector:
                     if not partial:
                         # Groups whose members were not reached would look ended or split.
                         self._observe_runaways(pair.ts_utc, boot_id, pst, sys_recs)
+                        self._watch_pileups(pair, pst)
                     cov.update(
                         n_procs_seen=pst.n_seen,
                         n_procs_interesting=pst.n_interesting,
@@ -449,6 +453,37 @@ class Collector:
         except Exception as exc:
             self.selfmon.fail("watch")
             self.store.log("error", "watch", "daemon watch failed", {"error": repr(exc)[:200]})
+
+    def _watch_pileups(self, pair, pst) -> None:
+        """Many copies of one program; runs inside the cycle transaction, complete walks only."""
+        assert self.store is not None
+        if not self.cfg.pileup.enabled:
+            return
+        try:
+            for e in self.pileup.observe(pair.ts_utc, pair.mono_ns / 1e9, pst.procs):
+                self.store.log(
+                    "info" if e["kind"] == "clear" else "warn",
+                    "pileup",
+                    e["log_message"],
+                    {
+                        k: e[k]
+                        for k in (
+                            "kind",
+                            "name",
+                            "count",
+                            "baseline",
+                            "total_u64",
+                            "since_utc",
+                            "commands",
+                            "parents",
+                        )
+                    },
+                )
+                if e["kind"] != "clear" and self.pileup_notify_fn is not None:
+                    self.pending_notes.append(Note(e["title"], e["message"], self.pileup_notify_fn))
+        except Exception as exc:
+            self.selfmon.fail("pileup")
+            self.store.log("error", "pileup", "pile-up watch failed", {"error": repr(exc)[:200]})
 
     def _watch_disk(self, pair) -> None:
         """Free-space lines, cleanup results and the launch decision; runs inside the cycle
