@@ -42,11 +42,41 @@ _SIZE_UNITS = {
 }
 
 
+def current_context_socket(docker_dir: Path | None = None) -> str | None:
+    """Unix socket of the docker CLI's current context (``docker context use``), if any.
+
+    Without this the sampler missed a context whose socket is not at a well-known path (here
+    ``dockerbox``, a remote engine forwarded to ~/.dockerbox/docker.sock) and fell back to
+    ``docker stats --no-stream`` every poll. Over that forwarded socket each such call left one
+    connection open on the engine's side: 4 a minute, which filled the box's sshd to its 256
+    open-file limit and froze every Docker call there (2026-12-14..17). Reads the CLI's own
+    files; never runs ``docker``."""
+    d = docker_dir or Path.home() / ".docker"
+    try:
+        name = json.loads((d / "config.json").read_text()).get("currentContext")
+    except (OSError, ValueError):
+        return None
+    if not name or name == "default":
+        return None
+    for meta in (d / "contexts" / "meta").glob("*/meta.json"):
+        try:
+            m = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            continue
+        if m.get("Name") == name:
+            host = ((m.get("Endpoints") or {}).get("docker") or {}).get("Host") or ""
+            return host[len("unix://") :] if host.startswith("unix://") else None
+    return None
+
+
 def candidate_sockets() -> list[str]:
     out: list[str] = []
     host = os.environ.get("DOCKER_HOST", "")
     if host.startswith("unix://"):
         out.append(host[len("unix://") :])
+    ctx = current_context_socket()
+    if ctx:
+        out.append(ctx)
     home = Path.home()
     for p in (
         home / ".docker" / "run" / "docker.sock",
@@ -87,7 +117,9 @@ class SocketTransport:
     def get(self, path: str):
         conn = UnixHTTPConnection(self.socket_path, self.timeout)
         try:
-            conn.request("GET", path, headers={"Host": "docker"})
+            # Connection: close so the engine ends its side too; a kept-alive connection through
+            # a forwarded socket stays open on the far end after we close ours.
+            conn.request("GET", path, headers={"Host": "docker", "Connection": "close"})
             resp = conn.getresponse()
             body = resp.read()
             if resp.status >= 400:
