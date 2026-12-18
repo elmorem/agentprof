@@ -25,7 +25,6 @@ read through ``cfg_fn`` on every step, so a changed setting applies at once.
 
 from __future__ import annotations
 
-import json
 import os
 import queue
 import re
@@ -37,7 +36,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from agentprof import clock, paths, procenv
+from agentprof import clock, dockerctx, paths, procenv
 from agentprof.config import StewardConfig
 
 GIB = 1024**3
@@ -456,24 +455,9 @@ class DockerContext(Action):
         self.next_check = 0.0
         self.backoff = 0.0
 
-    def config_file(self) -> Path:
-        if self._config_override is not None:
-            return self._config_override
-        base = os.environ.get("DOCKER_CONFIG")
-        return (
-            Path(base).expanduser() / "config.json"
-            if base
-            else Path.home() / ".docker" / "config.json"
-        )
-
     def current(self) -> str:
         """The docker CLI's context as `docker context show` reports it (env aside)."""
-        try:
-            data = json.loads(self.config_file().read_text())
-        except (OSError, ValueError):
-            return "default"
-        ctx = data.get("currentContext") if isinstance(data, dict) else None
-        return ctx if isinstance(ctx, str) and ctx else "default"
+        return dockerctx.current_context(self._config_override)
 
     def plan(self, sw, cfg, ctx, *, off):
         a = cfg.docker_context

@@ -181,6 +181,9 @@ def cmd_status(a) -> int:
         print(line)
     for line in _steward_lines(c.get("steward")):
         print(line)
+    if c and "attention" in c:
+        att = [a.get("message") for a in c.get("attention") or [] if isinstance(a, dict)]
+        print("  attention: " + ("; ".join(att) if att else "none (`agentprof watch` for detail)"))
     return 0
 
 
@@ -746,21 +749,29 @@ def cmd_actions(a) -> int:
 
 
 def cmd_watch(a) -> int:
+    """Exit 0: all clear; 1: something needs a person; 2: the check itself failed."""
     import json
     import time
 
     from agentprof import config, paths, watchreport
     from agentprof.store import Store
 
+    if not a.minutes > 0:
+        print("--minutes must be more than 0", file=sys.stderr)
+        return 2
     db = paths.db_path()
     if not db.exists():
         print("no database yet: start the collector with `agentprof start`", file=sys.stderr)
-        return 1
-    store = Store.open_readonly(db)
+        return 2
     try:
-        summary = watchreport.gather(config.load_safe()[0], store, time.time() - a.minutes * 60)
-    finally:
-        store.close()
+        store = Store.open_readonly(db)
+        try:
+            summary = watchreport.gather(config.load_safe()[0], store, time.time() - a.minutes * 60)
+        finally:
+            store.close()
+    except Exception as exc:
+        print(f"agentprof watch failed: {exc!r}", file=sys.stderr)
+        return 2
     print(json.dumps(summary, indent=2, default=str) if a.json else watchreport.render(summary))
     return 1 if summary["attention"] else 0
 
