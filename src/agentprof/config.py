@@ -7,6 +7,7 @@ Environment overrides: ``AGENTPROF_HOME``, ``AGENTPROF_CONFIG``, and
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
@@ -65,18 +66,57 @@ class ReportConfig:
 
 @dataclass
 class LimiterConfig:
-    """The pytest limit as it exists on this machine (used for report text and analysis)."""
+    """The pytest limit. ``max_runs`` and ``max_workers`` are the limits pytest-guard enforces:
+    agentprof writes them to guards.env (see GuardsConfig), so changing them here changes the
+    guard. Reports and analysis use the same values."""
 
     max_runs: int = 8  # concurrent pytest invocations (parent processes)
     max_workers: int = 2  # xdist workers per invocation
     mode: str = "rejecting"  # "rejecting" (deny + agent retry) | "queueing"
-    source: str = "~/.claude/hooks/pytest-guard.sh"
+    source: str = "~/.claude/hooks/pytest-guard.sh"  # the guard that enforces it (report text)
     # A rejection is attributed to the next job requested by the same session and category
     # within this window; the gap is that job's rejection back-off.
     backoff_window_min: float = 15.0
 
     def describe(self) -> str:
         return f"{self.max_runs} concurrent runs × {self.max_workers} xdist workers"
+
+
+@dataclass
+class GuardsConfig:
+    """Limits for the guards outside agentprof (pytest-guard, build-guard, memcap, grep-guard).
+
+    They do not read TOML: agentprof writes these values, with ``limiter.max_runs`` and
+    ``limiter.max_workers``, to ``guards.env`` (plain ``KEY=value`` lines) whenever the settings
+    change, and the guards read that file. An environment variable of the same name still wins
+    for one command. Invalid values fall back to the defaults.
+    """
+
+    pytest_max_load_per_cpu: int = 3  # pytest-guard: refuse at 1-minute load >= this x CPUs
+    pytest_total_max_gb: int = 16  # pytest-guard: refuse when all pytest runs hold this much
+    build_max_dotnet: int = 3  # build-guard: concurrent dotnet build/test/publish
+    build_max_node: int = 4  # build-guard: concurrent heavy node tools (tsc, ng test, ...)
+    build_max_load_per_cpu: int = 3  # build-guard: refuse at load >= this x CPUs
+    memcap_cap_gb: float = 16.0  # memcap: stop a test run past this footprint
+    memcap_pressure_cap_gb: float = 8.0  # memcap: ... or past this under memory pressure
+    memcap_min_kill_gb: float = 4.0  # `memcap kill` refuses below this footprint
+    grep_max_mb: int = 2048  # grep-guard: stop a grep past this much memory
+
+
+# guards.env name -> (section, key). The guards read these names.
+GUARD_ENV: dict[str, tuple[str, str]] = {
+    "PYTEST_MAX_RUNS": ("limiter", "max_runs"),
+    "PYTEST_MAX_WORKERS": ("limiter", "max_workers"),
+    "PYTEST_MAX_LOAD_PER_CPU": ("guards", "pytest_max_load_per_cpu"),
+    "PYTEST_TOTAL_MAX_GB": ("guards", "pytest_total_max_gb"),
+    "BUILD_MAX_DOTNET": ("guards", "build_max_dotnet"),
+    "BUILD_MAX_NODE": ("guards", "build_max_node"),
+    "BUILD_MAX_LOAD_PER_CPU": ("guards", "build_max_load_per_cpu"),
+    "MEMCAP_CAP_GB": ("guards", "memcap_cap_gb"),
+    "MEMCAP_PRESSURE_CAP_GB": ("guards", "memcap_pressure_cap_gb"),
+    "MEMCAP_MIN_KILL_GB": ("guards", "memcap_min_kill_gb"),
+    "GREP_GUARD_MAX_MB": ("guards", "grep_max_mb"),
+}
 
 
 @dataclass
@@ -207,6 +247,7 @@ class Config:
     storage: StorageConfig = field(default_factory=StorageConfig)
     report: ReportConfig = field(default_factory=ReportConfig)
     limiter: LimiterConfig = field(default_factory=LimiterConfig)
+    guards: GuardsConfig = field(default_factory=GuardsConfig)
     runaway: RunawayConfig = field(default_factory=RunawayConfig)
     watch: WatchConfig = field(default_factory=WatchConfig)
     pileup: PileupConfig = field(default_factory=PileupConfig)
@@ -251,8 +292,16 @@ def _apply(obj, data: dict) -> None:
         if key not in by_name:
             continue
         current = getattr(obj, key)
-        if hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-            _apply(current, value)
+        if hasattr(current, "__dataclass_fields__"):
+            if isinstance(value, dict):
+                _apply(current, value)
+            # a scalar where a table belongs is ignored: the section keeps its defaults
+        elif (
+            isinstance(current, (int, float))
+            and not isinstance(current, bool)
+            and isinstance(value, bool)
+        ):
+            continue  # true/false where a number belongs: keep the default (fail closed)
         elif isinstance(current, bool):
             setattr(obj, key, bool(value))
         elif isinstance(current, float) and isinstance(value, (int, float)):
@@ -263,35 +312,67 @@ def _apply(obj, data: dict) -> None:
             setattr(obj, key, value)
 
 
-def load(path: Path | None = None) -> Config:
-    cfg = Config()
+# The TOML tables that map onto Config sections (``outcome`` and ``categories`` are special).
+SECTIONS = (
+    "collect",
+    "privacy",
+    "storage",
+    "report",
+    "limiter",
+    "guards",
+    "runaway",
+    "watch",
+    "pileup",
+    "disk",
+    "offload",
+    "discovery",
+)
+
+
+# Environment overrides for sampling intervals (seconds): name -> [collect] key.
+ENV_INTERVALS = (
+    ("AGENTPROF_INTERVAL_HOST", "host_interval_s"),
+    ("AGENTPROF_INTERVAL_PROC", "proc_interval_s"),
+    ("AGENTPROF_INTERVAL_DOCKER", "docker_interval_s"),
+)
+
+
+def load(path: Path | None = None, *, apply_env: bool = True) -> Config:
+    """Defaults <- config.toml <- environment. Raises tomllib.TOMLDecodeError (a ValueError)
+    when the file does not parse; :func:`load_safe` turns that into defaults plus an error."""
     path = path or paths.config_path()
+    data = None
     if path.exists():
         with open(path, "rb") as fh:
             data = tomllib.load(fh)
-        cfg.source = str(path)
-        for section in (
-            "collect",
-            "privacy",
-            "storage",
-            "report",
-            "limiter",
-            "runaway",
-            "watch",
-            "pileup",
-            "disk",
-            "offload",
-            "discovery",
-        ):
+    return from_data(data, str(path) if data is not None else None, apply_env=apply_env)
+
+
+def load_safe(path: Path | None = None) -> tuple[Config, str | None]:
+    """Like :func:`load`, but a file that cannot be read or parsed gives the defaults and an
+    error message instead of an exception (the collector must still start)."""
+    path = path or paths.config_path()
+    try:
+        return load(path), None
+    except (OSError, ValueError) as exc:
+        return from_data(None, None), f"{path}: {exc}"
+
+
+def from_data(data: dict | None, source: str | None, *, apply_env: bool = True) -> Config:
+    """A Config from parsed TOML (None: defaults only). ``apply_env`` False leaves out the
+    AGENTPROF_INTERVAL_* overrides, to compare the file with what it produces."""
+    cfg = Config()
+    if data is not None:
+        cfg.source = source
+        for section in SECTIONS:
             if isinstance(data.get(section), dict):
                 _apply(getattr(cfg, section), data[section])
-        cfg.outcome = merged_rules(data.get("outcome"))
-        cfg.categories_extra = dict((data.get("categories") or {}).get("extra") or {})
-    for env_name, attr in (
-        ("AGENTPROF_INTERVAL_HOST", "host_interval_s"),
-        ("AGENTPROF_INTERVAL_PROC", "proc_interval_s"),
-        ("AGENTPROF_INTERVAL_DOCKER", "docker_interval_s"),
-    ):
+        outcome = data.get("outcome")
+        cfg.outcome = merged_rules(outcome if isinstance(outcome, dict) else None)
+        cats = data.get("categories")
+        extra = cats.get("extra") if isinstance(cats, dict) else None
+        cfg.categories_extra = dict(extra) if isinstance(extra, dict) else {}
+    for env_name, attr in ENV_INTERVALS if apply_env else ():
         raw = os.environ.get(env_name)
         if raw:
             try:
@@ -301,6 +382,7 @@ def load(path: Path | None = None) -> Config:
     _validate_watch(cfg.watch)
     _validate_pileup(cfg.pileup)
     _validate_disk(cfg.disk)
+    _validate_limits(cfg.limiter, cfg.guards)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
@@ -376,6 +458,34 @@ def _validate_disk(d: DiskConfig) -> None:
     d.session_dirs = [r for r in d.session_dirs if isinstance(r, str) and r]
 
 
+GUARD_LIMIT_MAX = 1_000_000  # far above any real limit; keeps bash arithmetic in range
+
+
+def _validate_limits(lim: LimiterConfig, g: GuardsConfig) -> None:
+    """Fail closed to defaults. The shell guards do integer arithmetic, so their limits must be
+    whole positive numbers; memcap's may be fractional. All must be finite and below
+    GUARD_LIMIT_MAX."""
+    dl, dg = LimiterConfig(), GuardsConfig()
+    for obj, default, name in (
+        (lim, dl, "max_runs"),
+        (lim, dl, "max_workers"),
+        *((g, dg, f.name) for f in fields(g)),
+    ):
+        v = getattr(obj, name)
+        want_int = isinstance(getattr(default, name), int)
+        if (
+            not _is_num(v)
+            or not math.isfinite(v)
+            or not 0 < v < GUARD_LIMIT_MAX
+            or (want_int and not float(v).is_integer())
+        ):
+            setattr(obj, name, getattr(default, name))
+        elif want_int:
+            setattr(obj, name, int(v))
+    if g.memcap_pressure_cap_gb > g.memcap_cap_gb:
+        g.memcap_cap_gb, g.memcap_pressure_cap_gb = dg.memcap_cap_gb, dg.memcap_pressure_cap_gb
+
+
 DEFAULT_TOML = """\
 # agentprof configuration. Every key is optional; defaults shown.
 
@@ -410,10 +520,22 @@ spool_keep_days = 7
 daily_hour_local = 7
 
 [limiter]
-max_runs = 8                 # pytest-guard.sh MAX_CONCURRENT_RUNS (invocations)
-max_workers = 2              # pytest-guard.sh MAX_WORKERS (xdist workers per run)
+max_runs = 8                 # pytest-guard: concurrent pytest runs (invocations), all sessions
+max_workers = 2              # pytest-guard: xdist workers allowed per run
 mode = "rejecting"           # the guard denies; agents retry after a back-off
 backoff_window_min = 15      # rejection -> next job in the same session within this window
+
+[guards]
+# Limits for the guards outside agentprof; written to guards.env, which the guards read.
+pytest_max_load_per_cpu = 3  # pytest-guard: refuse pytest at 1-minute load >= this x CPUs
+pytest_total_max_gb = 16     # pytest-guard: refuse when all pytest runs together hold this many GB
+build_max_dotnet = 3         # build-guard: concurrent dotnet build/test/publish commands
+build_max_node = 4           # build-guard: concurrent heavy node tools (tsc, ng test, jest, ...)
+build_max_load_per_cpu = 3   # build-guard: refuse builds at 1-minute load >= this x CPUs
+memcap_cap_gb = 16.0         # memcap: stop a test run that grows past this many GB
+memcap_pressure_cap_gb = 8.0 # memcap: ... or past this many GB while memory pressure is up
+memcap_min_kill_gb = 4.0     # `memcap kill` refuses processes smaller than this
+grep_max_mb = 2048           # grep-guard: stop a grep that uses more than this many MB
 
 [runaway]
 # A group = a root process + same-family descendants (a pytest run and its xdist workers).

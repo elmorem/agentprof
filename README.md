@@ -135,10 +135,43 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
 | `prune [--now]` | Retention + size cap (delegated to the collector while it holds the writer lock) |
 | `config [--init]` | Show effective config / write a default `config.toml` |
+| `settings [FILTER] [--changed] [--json]` | Every setting with its value, default and meaning (`settings disk`, `settings --changed`) |
+| `settings get KEY` / `settings set KEY VALUE` / `settings check` | Read one setting, change one in place (dated backup, validated first), or check the file |
 | `cleanup [--dry-run] [--json]` | Free disk space: clear tool caches that rebuild themselves (skips any tool that is busy) |
 | `cleanup --worktrees [--dry-run] [--yes]` | List old, clean, fully pushed git worktrees under `[disk] worktree_roots`; ask, then remove |
 
 ## Configuration
+
+All of agentprof's thresholds, and the limits of the guards around it, are settings in one
+file, `config.toml`. Change them with `agentprof settings set` or by editing the file:
+
+```sh
+agentprof settings --changed                      # what differs from the defaults
+agentprof settings set guards.build_max_dotnet 2  # one value; keeps comments, backs up the file
+agentprof settings check                          # unknown names, invalid values, parse errors
+```
+
+`set` refuses a value that would not take effect (wrong type, or one that validation would
+replace with the default) and leaves the file as it was; the previous file is kept as
+`config.toml.settings-bak-<time>` (the newest 20). The running collector notices a changed file
+within one cycle: `[guards]` and `[limiter]` apply at once, other sections when the collector
+restarts (`agentprof status` lists them). A file that does not parse is refused; the last good
+settings stay in force, and `status`, the log and one banner say so.
+
+**Guards outside agentprof.** pytest-guard, build-guard, memcap and grep-guard do not read TOML.
+agentprof writes their limits to `guards.env` next to `config.toml`, as plain `KEY=value` lines
+(`PYTEST_MAX_RUNS`, `PYTEST_MAX_WORKERS`, `PYTEST_MAX_LOAD_PER_CPU`, `PYTEST_TOTAL_MAX_GB`,
+`BUILD_MAX_DOTNET`, `BUILD_MAX_NODE`, `BUILD_MAX_LOAD_PER_CPU`, `MEMCAP_CAP_GB`,
+`MEMCAP_PRESSURE_CAP_GB`, `MEMCAP_MIN_KILL_GB`, `GREP_GUARD_MAX_MB`), whenever the settings
+change and at collector start. The file starts with `# format: 1`; each guard reads it on every
+run, accepts only its own names, and ignores a file in another format. An environment variable
+of the same name still wins (so one left in a shell profile hides later changes). While
+agentprof is stopped the guards keep the last values written; without the file they use their
+built-in defaults, which are the same as agentprof's. At start the collector logs any limit that
+differs from those defaults.
+
+A settings file that does not parse never stops the collector: it starts on the defaults and
+says so in the log, `status` and a banner, and other commands print the parse error.
 
 `agentprof config --init` writes a commented `config.toml`. Key knobs:
 

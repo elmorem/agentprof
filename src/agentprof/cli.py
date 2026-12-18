@@ -80,7 +80,10 @@ def cmd_doctor(a) -> int:
 def cmd_start(a) -> int:
     from agentprof import collector, config, paths, service
 
-    cfg = config.load()
+    cfg, error = config.load_safe()
+    if error:
+        print(f"warning: {error}\n  the collector runs on default settings until this is fixed "
+              "(`agentprof settings check`)", file=sys.stderr)  # fmt: skip
     config.write_default()
     collector.clear_crash_state()
     if a.foreground:
@@ -102,7 +105,10 @@ def cmd_stop(_a) -> int:
 def cmd_collect(a) -> int:
     from agentprof import collector, config
 
-    return collector.run_collector(config.load(), duration_s=a.duration, max_cycles=a.max_cycles)
+    # A settings file that does not parse must not stop the collector (a LaunchAgent restart
+    # loop): run on defaults; the collector reports the error in its log, status and a banner.
+    cfg, _error = config.load_safe()
+    return collector.run_collector(cfg, duration_s=a.duration, max_cycles=a.max_cycles)
 
 
 def cmd_status(a) -> int:
@@ -171,7 +177,28 @@ def cmd_status(a) -> int:
         )
     if c.get("disk"):
         print(_disk_line(c["disk"]))
+    for line in _settings_lines(c.get("settings") or {}):
+        print(line)
     return 0
+
+
+def _settings_lines(s: dict) -> list[str]:
+    """``status`` lines for the settings file: errors and changes waiting for a restart."""
+    out = []
+    if s.get("error"):
+        out.append(
+            "  settings: config.toml NOT loaded (last good settings in force) — "
+            "run `agentprof settings check`"
+        )
+    for p in s.get("problems") or []:
+        out.append(f"  settings: {p}")
+    if s.get("after_restart"):
+        keys = ", ".join(s["after_restart"][:6]) + (" ..." if len(s["after_restart"]) > 6 else "")
+        out.append(
+            f"  settings: changed, waiting for a collector restart: {keys} "
+            "(`agentprof stop && agentprof start`)"
+        )
+    return out
 
 
 def _watch_lines(watch: dict) -> list[str]:
@@ -534,6 +561,77 @@ def cmd_config(a) -> int:
     return 0
 
 
+def cmd_settings(a) -> int:
+    import json
+
+    from agentprof import paths, settings
+
+    words = list(a.words)
+    a.action = words.pop(0) if words and words[0] in ("list", "get", "set", "check") else "list"
+    if len(words) > (2 if a.action == "set" else 1) or (a.action == "check" and words):
+        print("usage: agentprof settings [list] [FILTER] | get KEY | set KEY VALUE | check",
+              file=sys.stderr)  # fmt: skip
+        return 2
+    a.key = words[0] if words else None
+    a.value = words[1] if len(words) > 1 else None
+    if a.action == "set":
+        if not a.key or a.value is None:
+            print("usage: agentprof settings set <key> <value>", file=sys.stderr)
+            return 2
+        try:
+            r = settings.set_value(a.key, a.value)
+        except settings.SettingsError as exc:
+            print(f"not changed: {exc}", file=sys.stderr)
+            return 1
+        print(f"{r['key']}: {settings.display(r['old'])} -> {settings.display(r['new'])}")
+        if r["backup"]:
+            print(f"  previous file kept as {r['backup']}")
+        print(
+            "  the running collector applies this within one cycle"
+            if r["live"]
+            else "  takes effect when the collector restarts (`agentprof stop && agentprof start`)"
+        )
+        return 0
+    if a.action == "check":
+        problems = settings.check()
+        for line in problems:
+            print(line)
+        if not problems:
+            print(f"{paths.config_path()}: no problems")
+        return 1 if problems else 0
+    rows = settings.describe()
+    if a.action == "get":
+        if not a.key:
+            print("usage: agentprof settings get <key>", file=sys.stderr)
+            return 2
+        rows = [r for r in rows if r["key"] == a.key]
+        if not rows:
+            print(f"no setting called {a.key}", file=sys.stderr)
+            return 1
+    elif a.key:  # `agentprof settings disk` lists one section (or any keys containing the text)
+        rows = [r for r in rows if a.key in r["key"]]
+    if a.changed:
+        rows = [r for r in rows if r["changed"]]
+    if a.json:
+        print(json.dumps(rows, indent=2, default=str))
+        return 0
+    print(f"# settings file: {paths.config_path()}")
+    error = settings.read_toml(paths.config_path())[1]
+    if error:
+        print(f"# {error}\n# showing the defaults; fix the file (`agentprof settings check`)")
+    section = None
+    for r in rows:
+        sec = r["key"].rsplit(".", 1)[0]
+        if sec != section:
+            section = sec
+            print(f"\n[{sec}]")
+        value = settings.display(r["value"])
+        mark = f"  (default {settings.display(r['default'])})" if r["changed"] else ""
+        help_text = f"  # {r['help']}" if r["help"] else ""
+        print(f"  {r['key'].rsplit('.', 1)[1]} = {value}{mark}{help_text}")
+    return 0
+
+
 # ---------------------------------------------------------------------------- parser
 def build_parser():
     import argparse
@@ -647,6 +745,20 @@ def build_parser():
     s.add_argument("--purge", action="store_true")
     s.set_defaults(func=cmd_uninstall)
 
+    s = sub.add_parser(
+        "settings",
+        help="list, change or check settings: `settings`, `settings set disk.warn_gb 80`",
+    )
+    s.add_argument(
+        "words",
+        nargs="*",
+        metavar="ARGS",
+        help="[list] [FILTER] | get KEY | set KEY VALUE | check (KEY is dotted: disk.warn_gb)",
+    )
+    s.add_argument("--changed", action="store_true", help="only settings not at their default")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_settings)
+
     s = sub.add_parser("config", help="show effective configuration")
     s.add_argument("--init", action="store_true", help="write a default config.toml if missing")
     s.set_defaults(func=cmd_config)
@@ -664,7 +776,19 @@ def main(argv: list[str] | None = None) -> int:
         return _run_fast(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    import tomllib
+
+    try:
+        return int(args.func(args) or 0)
+    except tomllib.TOMLDecodeError as exc:
+        from agentprof import paths
+
+        print(
+            f"agentprof: {paths.config_path()} is not valid TOML ({exc}); "
+            "fix it (see `agentprof settings check`)",
+            file=sys.stderr,
+        )
+        return 1
 
 
 if __name__ == "__main__":
