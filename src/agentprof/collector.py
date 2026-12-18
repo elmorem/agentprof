@@ -3,7 +3,8 @@
 Each cycle: clock pair + gap/drift check -> transaction 1 (host sample, gap lines, a coverage
 row with the gaps) -> spool ingest (a transaction per file) -> process walk and root-process
 read (no transaction held) -> transaction 2 (process rows, pytest counts on the host row,
-runaways, Docker poll when due, disk watch, the rest of the coverage row). The host sample goes
+runaways, Docker poll when due, disk watch, the rest of the coverage row) -> settings reload when
+config.toml changed (outside any transaction). The host sample goes
 first because it matters most when the machine is swapping hard, and the walk is the step most
 likely to block then (SPEC §M.11). Prunes every ``prune_every_h`` hours.
 
@@ -23,7 +24,8 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from agentprof import cleanup_ipc, clock, paths
+from agentprof import cleanup_ipc, clock, paths, settings
+from agentprof import config as config_mod
 from agentprof.analysis import incidents
 from agentprof.config import Config
 from agentprof.ingest import Ingester
@@ -144,6 +146,10 @@ class Collector:
         self.cycles = 0
         self.started_utc = clock.utc_now()
         self.last_sample_utc: str | None = None
+        # config.toml as of the last (re)load: (mtime_ns, size) or None when absent
+        self._settings_sig = _file_sig(paths.config_path())
+        self.settings_status: dict = {"error": None, "after_restart": [], "problems": []}
+        self.settings_notify_fn = notify_macos
 
     # ------------------------------------------------------------------ lifecycle
     def acquire_lock(self) -> None:
@@ -168,6 +174,10 @@ class Collector:
             rebuilt = self.ingester.rebuild_from_archive()
             store.log("info", "service", "rebuilt jobs from archived spool", {"files": rebuilt})
         store.log("info", "service", "collector started", {"pid": os.getpid()})
+        if settings.write_guards_env(self.cfg):
+            store.log(
+                "info", "settings", "wrote guards.env", {"path": str(settings.guards_env_path())}
+            )
         try:
             done = incidents.backfill_once(store, self.cfg)
             if done is not None:
@@ -266,6 +276,7 @@ class Collector:
             except Exception as exc:
                 store.log("error", "incidents", "materialize failed", {"error": repr(exc)[:200]})
         self._maybe_prune(pair.mono_ns)
+        self._maybe_reload_settings()
         self._write_status(cov)
 
     def _read_processes(self, pair, host_row: dict) -> tuple:
@@ -682,6 +693,65 @@ class Collector:
         self.last_prune_mono = mono_ns
         prune(self.store, self.cfg, ingester=self.ingester)
 
+    def _maybe_reload_settings(self) -> None:
+        """Reload config.toml when it changed. Sections in ``settings.LIVE_SECTIONS`` apply at
+        once (and guards.env is rewritten); changes elsewhere are listed as waiting for a
+        restart. A file that does not parse is refused: the last good settings stay in force,
+        and the log, the status file and one banner per broken version say so."""
+        assert self.store is not None
+        path = paths.config_path()
+        sig = _file_sig(path)
+        if sig == self._settings_sig:
+            return
+        self._settings_sig = sig
+        try:
+            new = config_mod.load(path)
+        except Exception as exc:
+            msg = repr(exc)[:300]
+            self.settings_status["error"] = msg
+            self.store.log(
+                "error",
+                "settings",
+                "settings file not loaded; keeping the last good settings",
+                {"error": msg},
+            )
+            try:
+                self.settings_notify_fn(
+                    "agentprof settings not loaded",
+                    "config.toml has an error; the last good settings stay in force. "
+                    "Run `agentprof settings check`.",
+                )
+            except Exception:
+                self.selfmon.fail("notify")
+            return
+        old = settings.flat(self.cfg)
+        fresh = settings.flat(new)
+        # Non-live sections of self.cfg still hold the values the collector started with, so
+        # this lists every change waiting for a restart, and drops one that was reverted.
+        changed = sorted(k for k in fresh if not settings.same(old[k], fresh[k]))
+        applied = [k for k in changed if k.split(".", 1)[0] in settings.LIVE_SECTIONS]
+        after_restart = [k for k in changed if k not in applied]
+        for section in settings.LIVE_SECTIONS:
+            setattr(self.cfg, section, getattr(new, section))
+        try:
+            problems = settings.check(path)
+        except Exception as exc:
+            problems = [f"check failed: {exc!r}"[:200]]
+        self.settings_status = {
+            "error": None,
+            "loaded_utc": clock.utc_now(),
+            "after_restart": after_restart,
+            "problems": problems[:20],
+        }
+        rewrote = settings.write_guards_env(self.cfg)
+        self.store.log(
+            "warn" if problems else "info",
+            "settings",
+            "settings reloaded",
+            {"applied": applied, "after_restart": after_restart, "problems": problems[:20],
+             "guards_env_rewritten": rewrote},
+        )  # fmt: skip
+
     def _write_status(self, cov: dict) -> None:
         status = {
             "pid": os.getpid(),
@@ -696,6 +766,7 @@ class Collector:
             "last_cycle_ms": cov.get("cycle_ms"),
             "watch": self.watch.snapshot(),
             "pileups": self.pileup.snapshot(),
+            "settings": self.settings_status,
             "disk": (
                 {
                     **self.disk.snapshot(),
@@ -712,6 +783,14 @@ class Collector:
             tmp.replace(paths.status_file())
         except OSError:
             pass
+
+
+def _file_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
 
 
 def _cleanup_detail(summary: dict) -> dict:
