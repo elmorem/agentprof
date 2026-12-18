@@ -275,14 +275,17 @@ telemetry errors to stderr).
 
 Plan and reasons: [`docs/plans/2026-12-18-active-management.md`](docs/plans/2026-12-18-active-management.md).
 Each action has a mode in `[steward]`: `off`, `dry-run` (record and notify what it would do;
-the default for a new action) or `on`. Dry-run decisions count against the cooldown and daily
-cap, so a week of dry run shows how often the real action would run.
+the default for a new action) or `on`. Cooldowns and daily caps are counted per mode, so a week
+of dry run shows how often the real action would run, and switching to `on` is not delayed by
+it. Commands (probes and effects) run on one worker thread, so a slow `docker` or `mdfind`
+never delays a sample; the collector stays the only database writer. Memory-pressure time is
+measured on a clock that stops during sleep, and a sampling gap starts the count again.
 
 | Action | When | What |
 |---|---|---|
-| `fseventsd` restart | it holds `over_gb` (3 GB) and memory pressure has been at warning or worse for `pressure_minutes` (10) | `sudo -n /usr/bin/killall fseventsd`; launchd starts a fresh one at once; a minute later agentprof checks a new one is running |
-| docker context | the docker CLI is not on `context` (`dockerbox`), that context answers, and no test run is active | `docker context use dockerbox` |
-| Spotlight check (report only) | every `check_every_h` (6 h) | tells you if Spotlight indexes a folder in `exclude`; add it in System Settings > Spotlight > Search Privacy (macOS ignores `.metadata_never_index`) |
+| `fseventsd` restart | a fresh reading (under a minute old) shows it holds `over_gb` (3 GB), and memory pressure has been at warning or worse for `pressure_minutes` (10; a dip under a minute does not end the spell) | `sudo -n /usr/bin/killall fseventsd`; launchd starts a fresh one at once; a minute later agentprof checks a new one is running |
+| docker context | the docker CLI is not on `context` (`dockerbox`), that context answers within 3 s, no test run or `docker` command is running, and `DOCKER_CONTEXT`/`DOCKER_HOST` are not set for agentprof | `docker context use dockerbox`; probes back off to 30 min while the context does not answer |
+| Spotlight check (report only) | 10 min after start, then every `check_every_h` (6 h) | tells you if Spotlight indexes a folder in `exclude` (empty by default); add it in System Settings > Spotlight > Search Privacy (macOS ignores `.metadata_never_index`) |
 
 ```sh
 agentprof steward                                  # modes at a glance; `steward off` stops all actions

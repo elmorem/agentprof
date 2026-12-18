@@ -152,6 +152,7 @@ class Collector:
         self.settings_notify_fn = notify_macos
         # Reads self.cfg.steward on every step: [steward] is a live section.
         self.steward = steward.Steward(lambda: self.cfg.steward)
+        self._cycle_gap = False  # this cycle followed a sampling gap (for the steward)
         self.steward_notify_fn = notify_macos
 
     # ------------------------------------------------------------------ lifecycle
@@ -180,10 +181,13 @@ class Collector:
         self._settings_at_start()
         try:
             since = clock.utc_from_epoch(time.time() - steward.DAY_S)
-            self.steward.load_history(
-                [(r["name"], clock.parse_utc(r["ts_utc"])) for r in store.actions_since(since)
-                 if r["outcome"] in ("would", "done", "failed")]
-            )  # fmt: skip
+            self.steward.load_history([
+                {"name": r["name"], "mode": r["mode"], "target": r["target"],
+                 "outcome": r["outcome"], "run_id": r["run_id"],
+                 "epoch": clock.parse_utc(r["ts_utc"]),
+                 "reason": json.loads(r["reason_json"] or "{}")}
+                for r in store.actions_since(since)
+            ])  # fmt: skip
         except Exception as exc:
             store.log(
                 "error", "steward", "could not load action history", {"error": repr(exc)[:200]}
@@ -243,6 +247,7 @@ class Collector:
         t_start = clock.mono_now()
         self.cycles += 1
         gaps = self.drift.check(pair)
+        self._cycle_gap = bool(gaps)
         cov: dict = {"ts_utc": pair.ts_utc, "mono_ns": pair.mono_ns}
 
         # Transaction 1: the host sample, gap lines and a coverage row holding the gaps, before
@@ -705,29 +710,41 @@ class Collector:
         prune(self.store, self.cfg, ingester=self.ingester)
 
     def _steward_step(self, host_row: dict) -> None:
-        """Steward actions, after the cycle committed (they run commands). Each decision is
-        stored in its own transaction; a failure here never costs the cycle's sample."""
+        """Steward actions, after the cycle committed. ``step`` is cheap: commands run on the
+        steward's worker thread and their results are recorded here in a later cycle, each
+        decision in its own transaction. A failure here never costs the cycle's sample."""
         assert self.store is not None
+        observed = self.watch.last_observed
         try:
             decisions = self.steward.step(
-                pressure_level=host_row.get("os_pressure_level"),
-                compressor_bytes=host_row.get("compressor_bytes_u64"),
-                watch=self.watch.snapshot(),
+                steward.StepContext(
+                    pressure_level=host_row.get("os_pressure_level"),
+                    compressor_bytes=host_row.get("compressor_bytes_u64"),
+                    daemons=self.watch.snapshot(),
+                    daemons_age_s=None if observed is None else time.monotonic() - observed,
+                    gap=self._cycle_gap,
+                )
             )
         except Exception as exc:
             self.selfmon.fail("steward")
             self.store.log("error", "steward", "steward step failed", {"error": repr(exc)[:300]})
             return
+        errors, self.steward.errors = self.steward.errors, []
+        for err in errors:
+            self.selfmon.fail("steward")
+            self.store.log("error", "steward", "steward job failed", {"error": err})
         for d in decisions:
             try:
                 self.store.begin()
-                self.store.insert_action({"ts_utc": clock.utc_now(), **d.__dict__})
+                row = {k: v for k, v in d.__dict__.items() if k != "note"}
+                self.store.insert_action({"ts_utc": clock.utc_now(), **row})
                 self.store.log(
                     "warn" if d.outcome in ("failed", "not-verified", "needs-you") else "info",
                     "steward",
                     f"{d.name}: {d.outcome}",
-                    {"mode": d.mode, "reason": d.reason, "result": d.result},
-                )
+                    {"mode": d.mode, "target": d.target, "run_id": d.run_id,
+                     "reason": d.reason, "result": d.result},
+                )  # fmt: skip
                 self.store.commit()
             except Exception as exc:
                 self.store.rollback()

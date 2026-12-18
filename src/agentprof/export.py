@@ -22,7 +22,7 @@ from agentprof import __version__, clock
 from agentprof.analysis import correlate as cx
 from agentprof.analysis import report as rpt
 from agentprof.config import Config
-from agentprof.redact import redact_detail, redact_text
+from agentprof.redact import hash_value, redact_detail, redact_text
 
 DROPPED_COLUMNS = {"job": ("argv_redacted",), "process_sample": ("cmdline_redacted",)}
 
@@ -74,11 +74,13 @@ def _scrub_db(src: Path, dest: Path) -> None:
     tables = {r[0] for r in d.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "action" in tables:
         for r in d.execute(
-            "SELECT id, reason_json, settings_json, result_json FROM action"
+            "SELECT id, target, reason_json, settings_json, result_json FROM action"
         ).fetchall():
             d.execute(
-                "UPDATE action SET reason_json=?, settings_json=?, result_json=? WHERE id=?",
-                (*(_redact_json(r[c]) for c in ("reason_json", "settings_json", "result_json")),
+                "UPDATE action SET target=?, reason_json=?, settings_json=?, result_json=? "
+                "WHERE id=?",
+                (_deep_redact(r["target"] or ""),
+                 *(_redact_json(r[c]) for c in ("reason_json", "settings_json", "result_json")),
                  r["id"]),
             )  # fmt: skip
     for r in d.execute(
@@ -97,15 +99,27 @@ def _scrub_db(src: Path, dest: Path) -> None:
 
 
 def _redact_json(text: str | None) -> str | None:
+    """Redact every string at any depth; a value that is a path (absolute or ~/...) becomes a
+    hash, so folder names (Spotlight folders, worktrees) never leave the machine."""
     if text is None:
         return None
     try:
         data = json.loads(text)
     except ValueError:
         return json.dumps({})
-    if not isinstance(data, dict):
-        return json.dumps({})
-    return json.dumps(redact_detail(data), sort_keys=True)
+    return json.dumps(_deep_redact(data), sort_keys=True)
+
+
+def _deep_redact(value):
+    if isinstance(value, dict):
+        return {str(k)[:64]: _deep_redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deep_redact(v) for v in value]
+    if isinstance(value, str):
+        if value.startswith(("/", "~")):
+            return f"[path:{hash_value(value)}]"
+        return redact_text(value)
+    return value
 
 
 def _csv(rows: list[dict], columns: list[str]) -> str:

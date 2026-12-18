@@ -673,7 +673,8 @@ def cmd_steward(a) -> int:
     if a.action == "off":
         steward.off_file().parent.mkdir(parents=True, exist_ok=True)
         steward.off_file().write_text("off\n")
-        print("steward off: agentprof takes no actions until `agentprof steward on`")
+        print(f"steward off: agentprof takes no actions until `agentprof steward on` "
+              f"({steward.off_file()})")  # fmt: skip
         return 0
     if a.action == "on":
         steward.off_file().unlink(missing_ok=True)
@@ -721,7 +722,9 @@ def cmd_actions(a) -> int:
         store.close()
     out = [
         {
-            "ts_utc": r["ts_utc"], "name": r["name"], "mode": r["mode"], "outcome": r["outcome"],
+            "ts_utc": r["ts_utc"], "run_id": r["run_id"], "name": r["name"],
+            "target": r["target"], "mode": r["mode"], "outcome": r["outcome"],
+            "duration_ms": r["duration_ms"],
             "reason": json.loads(r["reason_json"] or "{}"),
             "result": json.loads(r["result_json"] or "{}"),
         }
@@ -735,7 +738,10 @@ def cmd_actions(a) -> int:
         return 0
     for r in out:
         why = ", ".join(f"{k} {v}" for k, v in r["reason"].items() if v not in (None, ""))
-        print(f"{r['ts_utc'][:19]}  {r['name']:<18} {r['outcome']:<12} ({r['mode']})  {why}")
+        target = f" [{r['target']}]" if r["target"] else ""
+        print(
+            f"{r['ts_utc'][:19]}  {r['name']:<18} {r['outcome']:<12} ({r['mode']}){target}  {why}"
+        )
     return 0
 
 

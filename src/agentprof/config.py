@@ -247,10 +247,11 @@ class DockerContextAction:
 @dataclass
 class SpotlightCheck:
     """Check that Spotlight leaves these folders alone. Report only: excluding a folder needs
-    System Settings > Spotlight > Search Privacy (macOS ignores .metadata_never_index)."""
+    System Settings > Spotlight > Search Privacy (macOS ignores .metadata_never_index). The
+    first check runs 10 minutes after the collector starts."""
 
     mode: str = "on"  # off | on
-    exclude: list[str] = field(default_factory=lambda: ["~/_code/duxre"])
+    exclude: list[str] = field(default_factory=list)  # e.g. ["~/code/bigrepo"]
     check_every_h: float = 6.0
 
 
@@ -692,7 +693,7 @@ max_per_day = 10
 # Check that Spotlight is not indexing these folders (report only; exclude them in System
 # Settings > Spotlight > Search Privacy, because macOS ignores .metadata_never_index).
 mode = "on"                  # off | on
-exclude = ["~/_code/duxre"]  # folders that should not be indexed
+exclude = []                 # folders that should not be indexed, e.g. ["~/code/bigrepo"]
 check_every_h = 6            # how often to check
 
 [outcome]
