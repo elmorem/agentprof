@@ -40,6 +40,50 @@ def test_image_tag_stripping():
     assert strip_image_tag("x/y@sha256:abc") == "x/y"
 
 
+def _write_context(d, current, contexts):
+    import json
+
+    (d / "contexts" / "meta").mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"currentContext": current}))
+    for i, (name, host) in enumerate(contexts):
+        (d / "contexts" / "meta" / f"h{i}").mkdir()
+        meta = {"Name": name, "Endpoints": {"docker": {"Host": host}}}
+        (d / "contexts" / "meta" / f"h{i}" / "meta.json").write_text(json.dumps(meta))
+
+
+def test_current_context_socket_follows_docker_context_use(tmp_path):
+    from agentprof.sampler.docker import current_context_socket
+
+    _write_context(
+        tmp_path,
+        "dockerbox",
+        [
+            ("desktop-linux", "unix:///u/.docker/run/docker.sock"),
+            ("dockerbox", "unix:///u/.dockerbox/docker.sock"),
+        ],
+    )
+    assert current_context_socket(tmp_path) == "/u/.dockerbox/docker.sock"
+
+
+def test_current_context_socket_ignores_default_ssh_and_missing(tmp_path):
+    from agentprof.sampler.docker import current_context_socket
+
+    assert current_context_socket(tmp_path) is None, "no config.json"
+    _write_context(tmp_path, "remote", [("remote", "ssh://box")])
+    assert current_context_socket(tmp_path) is None, "not a unix socket"
+    (tmp_path / "config.json").write_text('{"currentContext": "default"}')
+    assert current_context_socket(tmp_path) is None
+
+
+def test_candidate_sockets_put_current_context_before_well_known_paths(monkeypatch):
+    from agentprof.sampler import docker
+
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.setattr(docker, "current_context_socket", lambda: "/ctx.sock")
+    socks = docker.candidate_sockets()
+    assert socks[0] == "/ctx.sock" and len(socks) == len(set(socks))
+
+
 def test_parse_size():
     assert parse_size("1.5GiB") == int(1.5 * 2**30)
     assert parse_size("10MB") == 10_000_000
