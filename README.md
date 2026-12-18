@@ -133,6 +133,7 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `note [job_id] [text…] [--event granted]` | Attach a note / manual `granted` event |
 | `gate --reason R [--running N --limit M] [--session ID]` | Record a limiter rejection (called by the pytest guard hook) |
 | `report [--daily\|--weekly] [--since ISO] [--out F] [--no-save]` | Markdown report |
+| `watch [--minutes 30] [--json]` | Machine health in a few lines: memory, load, swap, disk, watched daemons, pressure incidents, runaways, memcap stops, guard refusals (and sessions refused over and over), Docker, steward actions. Exits 1 when something needs a person, so a scheduled check can alert on it |
 | `incidents [--days N] [--since ISO] [--json]` | Memory-pressure incidents and runaway process groups (kept permanently) |
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
 | `prune [--now]` | Retention + size cap (delegated to the collector while it holds the writer lock) |

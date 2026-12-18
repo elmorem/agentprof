@@ -745,6 +745,26 @@ def cmd_actions(a) -> int:
     return 0
 
 
+def cmd_watch(a) -> int:
+    import json
+    import time
+
+    from agentprof import config, paths, watchreport
+    from agentprof.store import Store
+
+    db = paths.db_path()
+    if not db.exists():
+        print("no database yet: start the collector with `agentprof start`", file=sys.stderr)
+        return 1
+    store = Store.open_readonly(db)
+    try:
+        summary = watchreport.gather(config.load_safe()[0], store, time.time() - a.minutes * 60)
+    finally:
+        store.close()
+    print(json.dumps(summary, indent=2, default=str) if a.json else watchreport.render(summary))
+    return 1 if summary["attention"] else 0
+
+
 # ---------------------------------------------------------------------------- parser
 def build_parser():
     import argparse
@@ -882,6 +902,13 @@ def build_parser():
     s.add_argument("--days", type=float, default=7.0)
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_actions)
+
+    s = sub.add_parser(
+        "watch", help="machine health summary: memory, disk, incidents, guards, docker, steward"
+    )
+    s.add_argument("--minutes", type=float, default=30.0, help="look back this far (default 30)")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_watch)
 
     s = sub.add_parser("config", help="show effective configuration")
     s.add_argument("--init", action="store_true", help="write a default config.toml if missing")
