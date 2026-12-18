@@ -415,7 +415,39 @@ class Store:
             ),
         )
 
+    def insert_action(self, row: dict) -> None:
+        """One steward decision (migration 010)."""
+        self.conn.execute(
+            "INSERT INTO action (host_id, ts_utc, run_id, name, target, mode, outcome, "
+            "duration_ms, reason_json, settings_json, result_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.host_id,
+                row["ts_utc"],
+                row["run_id"],
+                row["name"],
+                row.get("target") or "",
+                row["mode"],
+                row["outcome"],
+                row.get("duration_ms"),
+                json.dumps(row.get("reason") or {}, sort_keys=True),
+                json.dumps(row.get("settings") or {}, sort_keys=True),
+                json.dumps(row.get("result") or {}, sort_keys=True),
+            ),
+        )
+
     # ------------------------------------------------------------------ reads
+    def actions_since(self, ts_utc: str) -> list[sqlite3.Row]:
+        if not self._has_table("action"):
+            return []
+        return list(
+            self.conn.execute(
+                "SELECT id, ts_utc, run_id, name, target, mode, outcome, duration_ms, reason_json, "
+                "settings_json, result_json FROM action WHERE ts_utc >= ? ORDER BY ts_utc, id",
+                (ts_utc,),
+            )
+        )
+
     def active_jobs(self) -> list[sqlite3.Row]:
         """Jobs that have started (pgid known) and not finished."""
         return self.conn.execute(

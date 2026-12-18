@@ -90,11 +90,43 @@ def _imports(p: Path) -> set[str]:
     return out
 
 
+def _module_file(module: str) -> Path | None:
+    if not module.startswith("agentprof."):
+        return None
+    rel = Path(*module.split(".")[1:])
+    for cand in (SRC / f"{rel}.py", SRC / rel / "__init__.py"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def _imports_transitive(p: Path) -> set[str]:
+    """Every agentprof module reachable from ``p`` through imports (any depth)."""
+    seen: set[str] = set()
+    todo = [p]
+    done: set[Path] = set()
+    while todo:
+        f = todo.pop()
+        if f in done:
+            continue
+        done.add(f)
+        for mod in _imports(f):
+            if mod.startswith("agentprof"):
+                seen.add(mod)
+                nxt = _module_file(mod)
+                if nxt is not None:
+                    todo.append(nxt)
+    return seen
+
+
 def test_collector_never_loads_the_deleting_module():
     """The always-running observer starts cleanups as a separate process; it never imports
-    cleanup.py, so it cannot call deletion code by accident."""
-    for name in ("collector.py", "cleanup_ipc.py", "sampler/diskwatch.py"):
-        assert "agentprof.cleanup" not in _imports(SRC / name), name
+    cleanup.py, directly or through another module (the steward), so it cannot call deletion
+    code by accident."""
+    for name in ("collector.py", "cleanup_ipc.py", "sampler/diskwatch.py", "steward.py"):
+        reached = _imports_transitive(SRC / name)
+        assert "agentprof.cleanup" not in reached, name
+        assert not any(m.startswith("agentprof.cleanup.") for m in reached), name
     # `nice` appears only as /usr/bin/nice in argv: it lowers agentprof's own child's priority.
     assert '"/usr/bin/nice"' in (SRC / "cleanup_ipc.py").read_text()
 
