@@ -163,9 +163,15 @@ agentprof writes their limits to `guards.env` next to `config.toml`, as plain `K
 (`PYTEST_MAX_RUNS`, `PYTEST_MAX_WORKERS`, `PYTEST_MAX_LOAD_PER_CPU`, `PYTEST_TOTAL_MAX_GB`,
 `BUILD_MAX_DOTNET`, `BUILD_MAX_NODE`, `BUILD_MAX_LOAD_PER_CPU`, `MEMCAP_CAP_GB`,
 `MEMCAP_PRESSURE_CAP_GB`, `MEMCAP_MIN_KILL_GB`, `GREP_GUARD_MAX_MB`), whenever the settings
-change and at collector start. Each guard reads that file on every run; an environment variable
-of the same name still wins for one command, and a missing file leaves the guard's built-in
-defaults.
+change and at collector start. The file starts with `# format: 1`; each guard reads it on every
+run, accepts only its own names, and ignores a file in another format. An environment variable
+of the same name still wins (so one left in a shell profile hides later changes). While
+agentprof is stopped the guards keep the last values written; without the file they use their
+built-in defaults, which are the same as agentprof's. At start the collector logs any limit that
+differs from those defaults.
+
+A settings file that does not parse never stops the collector: it starts on the defaults and
+says so in the log, `status` and a banner, and other commands print the parse error.
 
 `agentprof config --init` writes a commented `config.toml`. Key knobs:
 

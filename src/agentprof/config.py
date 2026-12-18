@@ -7,6 +7,7 @@ Environment overrides: ``AGENTPROF_HOME``, ``AGENTPROF_CONFIG``, and
 
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
@@ -65,12 +66,14 @@ class ReportConfig:
 
 @dataclass
 class LimiterConfig:
-    """The pytest limit as it exists on this machine (used for report text and analysis)."""
+    """The pytest limit. ``max_runs`` and ``max_workers`` are the limits pytest-guard enforces:
+    agentprof writes them to guards.env (see GuardsConfig), so changing them here changes the
+    guard. Reports and analysis use the same values."""
 
     max_runs: int = 8  # concurrent pytest invocations (parent processes)
     max_workers: int = 2  # xdist workers per invocation
     mode: str = "rejecting"  # "rejecting" (deny + agent retry) | "queueing"
-    source: str = "~/.claude/hooks/pytest-guard.sh"
+    source: str = "~/.claude/hooks/pytest-guard.sh"  # the guard that enforces it (report text)
     # A rejection is attributed to the next job requested by the same session and category
     # within this window; the gap is that job's rejection back-off.
     backoff_window_min: float = 15.0
@@ -289,8 +292,16 @@ def _apply(obj, data: dict) -> None:
         if key not in by_name:
             continue
         current = getattr(obj, key)
-        if hasattr(current, "__dataclass_fields__") and isinstance(value, dict):
-            _apply(current, value)
+        if hasattr(current, "__dataclass_fields__"):
+            if isinstance(value, dict):
+                _apply(current, value)
+            # a scalar where a table belongs is ignored: the section keeps its defaults
+        elif (
+            isinstance(current, (int, float))
+            and not isinstance(current, bool)
+            and isinstance(value, bool)
+        ):
+            continue  # true/false where a number belongs: keep the default (fail closed)
         elif isinstance(current, bool):
             setattr(obj, key, bool(value))
         elif isinstance(current, float) and isinstance(value, (int, float)):
@@ -318,23 +329,50 @@ SECTIONS = (
 )
 
 
-def load(path: Path | None = None) -> Config:
-    cfg = Config()
+# Environment overrides for sampling intervals (seconds): name -> [collect] key.
+ENV_INTERVALS = (
+    ("AGENTPROF_INTERVAL_HOST", "host_interval_s"),
+    ("AGENTPROF_INTERVAL_PROC", "proc_interval_s"),
+    ("AGENTPROF_INTERVAL_DOCKER", "docker_interval_s"),
+)
+
+
+def load(path: Path | None = None, *, apply_env: bool = True) -> Config:
+    """Defaults <- config.toml <- environment. Raises tomllib.TOMLDecodeError (a ValueError)
+    when the file does not parse; :func:`load_safe` turns that into defaults plus an error."""
     path = path or paths.config_path()
+    data = None
     if path.exists():
         with open(path, "rb") as fh:
             data = tomllib.load(fh)
-        cfg.source = str(path)
+    return from_data(data, str(path) if data is not None else None, apply_env=apply_env)
+
+
+def load_safe(path: Path | None = None) -> tuple[Config, str | None]:
+    """Like :func:`load`, but a file that cannot be read or parsed gives the defaults and an
+    error message instead of an exception (the collector must still start)."""
+    path = path or paths.config_path()
+    try:
+        return load(path), None
+    except (OSError, ValueError) as exc:
+        return from_data(None, None), f"{path}: {exc}"
+
+
+def from_data(data: dict | None, source: str | None, *, apply_env: bool = True) -> Config:
+    """A Config from parsed TOML (None: defaults only). ``apply_env`` False leaves out the
+    AGENTPROF_INTERVAL_* overrides, to compare the file with what it produces."""
+    cfg = Config()
+    if data is not None:
+        cfg.source = source
         for section in SECTIONS:
             if isinstance(data.get(section), dict):
                 _apply(getattr(cfg, section), data[section])
-        cfg.outcome = merged_rules(data.get("outcome"))
-        cfg.categories_extra = dict((data.get("categories") or {}).get("extra") or {})
-    for env_name, attr in (
-        ("AGENTPROF_INTERVAL_HOST", "host_interval_s"),
-        ("AGENTPROF_INTERVAL_PROC", "proc_interval_s"),
-        ("AGENTPROF_INTERVAL_DOCKER", "docker_interval_s"),
-    ):
+        outcome = data.get("outcome")
+        cfg.outcome = merged_rules(outcome if isinstance(outcome, dict) else None)
+        cats = data.get("categories")
+        extra = cats.get("extra") if isinstance(cats, dict) else None
+        cfg.categories_extra = dict(extra) if isinstance(extra, dict) else {}
+    for env_name, attr in ENV_INTERVALS if apply_env else ():
         raw = os.environ.get(env_name)
         if raw:
             try:
@@ -420,9 +458,13 @@ def _validate_disk(d: DiskConfig) -> None:
     d.session_dirs = [r for r in d.session_dirs if isinstance(r, str) and r]
 
 
+GUARD_LIMIT_MAX = 1_000_000  # far above any real limit; keeps bash arithmetic in range
+
+
 def _validate_limits(lim: LimiterConfig, g: GuardsConfig) -> None:
     """Fail closed to defaults. The shell guards do integer arithmetic, so their limits must be
-    whole positive numbers; memcap's may be fractional."""
+    whole positive numbers; memcap's may be fractional. All must be finite and below
+    GUARD_LIMIT_MAX."""
     dl, dg = LimiterConfig(), GuardsConfig()
     for obj, default, name in (
         (lim, dl, "max_runs"),
@@ -431,7 +473,12 @@ def _validate_limits(lim: LimiterConfig, g: GuardsConfig) -> None:
     ):
         v = getattr(obj, name)
         want_int = isinstance(getattr(default, name), int)
-        if not _is_num(v) or v <= 0 or (want_int and not float(v).is_integer()):
+        if (
+            not _is_num(v)
+            or not math.isfinite(v)
+            or not 0 < v < GUARD_LIMIT_MAX
+            or (want_int and not float(v).is_integer())
+        ):
             setattr(obj, name, getattr(default, name))
         elif want_int:
             setattr(obj, name, int(v))

@@ -173,7 +173,7 @@ def test_limiter_counts_must_be_positive_whole_numbers(write_config):
 # ------------------------------------------------------------------------------------ guards.env
 def test_guards_env_has_every_guard_value_as_plain_lines(write_config):
     write_config("[limiter]\nmax_runs = 6\n[guards]\nmemcap_pressure_cap_gb = 7.5\n")
-    assert settings.write_guards_env(config.load()) is True
+    assert settings.write_guards_env(config.load()) == "written"
     env = dict(
         ln.split("=", 1)
         for ln in settings.guards_env_path().read_text().splitlines()
@@ -182,7 +182,9 @@ def test_guards_env_has_every_guard_value_as_plain_lines(write_config):
     assert set(env) == set(config.GUARD_ENV)
     assert env["PYTEST_MAX_RUNS"] == "6" and env["MEMCAP_PRESSURE_CAP_GB"] == "7.5"
     assert env["MEMCAP_CAP_GB"] == "16" and env["GREP_GUARD_MAX_MB"] == "2048"
-    assert settings.write_guards_env(config.load()) is False  # unchanged: not rewritten
+    assert settings.write_guards_env(config.load()) == "unchanged"  # not rewritten
+    assert settings.guards_env_path().read_text().startswith("# format: 1\n")
+    assert settings.guards_env_path().stat().st_mode & 0o777 == 0o644
 
 
 def test_set_rewrites_guards_env():
@@ -226,7 +228,10 @@ def test_collector_writes_guards_env_at_start(write_config):
     c, _ = _collector()
     try:
         assert "BUILD_MAX_DOTNET=2" in settings.guards_env_path().read_text()
-        assert _settings_log(c)[0][1] == "wrote guards.env"
+        level, msg, detail = _settings_log(c)[0]
+        assert (level, msg) == ("warn", "guard limits differ from the guards' defaults")
+        assert detail["differ"] == {"BUILD_MAX_DOTNET": ["2", "3"]}
+        assert detail["guards_env"] == "written"
     finally:
         c.close()
 
@@ -238,7 +243,7 @@ def test_collector_applies_live_sections_and_lists_the_rest_for_restart(write_co
     c, sent = _collector()
     try:
         c.cycle()
-        assert [m for _, m, _ in _settings_log(c)] == ["wrote guards.env"]  # no change, no reload
+        assert [m for _, m, _ in _settings_log(c)] == ["guard limits"]  # no change, no reload
         _touch(
             p, BASE + "[guards]\nbuild_max_dotnet = 2\n[disk]\nenabled = false\nwarn_gb = 80.0\n"
         )
@@ -316,3 +321,163 @@ def test_cli_settings_list_get_set_check(write_config):
     r = ap("settings", "set", "guards.build_max_node", "zero")
     assert r.returncode == 1 and "not changed" in r.stderr
     assert ap("settings", "set", "a", "b", "c").returncode == 2
+
+
+# ------------------------------------------------------------------------------------ review fixes
+def test_a_reload_that_fails_costs_the_reload_not_the_cycle(write_config, monkeypatch):
+    p = write_config(BASE + "[guards]\nbuild_max_dotnet = 2\n")
+    c, _ = _collector()
+    try:
+        monkeypatch.setattr(settings, "flat", lambda _cfg: 1 / 0)
+        _touch(p, BASE + "[guards]\nbuild_max_dotnet = 1\n")
+        cycles = c.cycles
+        c.cycle()  # must not raise
+        assert c.cycles == cycles + 1
+        assert c.settings_status["error"].startswith("reload failed")
+        assert _settings_log(c)[-1][:2] == ("error", "settings reload failed")
+        assert json.loads(paths.status_file().read_text())["settings"]["error"]
+    finally:
+        c.close()
+
+
+def test_a_scalar_where_a_table_belongs_is_ignored(write_config):
+    write_config("[collect]\ninteresting = 5\n")
+    cfg = config.load()
+    assert cfg.collect.interesting.min_rss_mb == 200.0
+    settings.flat(cfg)  # no AttributeError
+    assert "collect.interesting: unknown setting (ignored)" in settings.check()
+
+
+@pytest.mark.parametrize(
+    ("toml", "field", "expected"),
+    [
+        ("[guards]\nmemcap_cap_gb = inf\n", "memcap_cap_gb", 16.0),
+        ("[guards]\nmemcap_pressure_cap_gb = nan\n", "memcap_pressure_cap_gb", 8.0),
+        ("[guards]\nbuild_max_node = 1e30\n", "build_max_node", 4),
+        ("[guards]\nbuild_max_node = true\n", "build_max_node", 4),
+    ],
+)
+def test_non_finite_huge_and_boolean_limits_fall_back(write_config, toml, field, expected):
+    write_config(toml)
+    cfg = config.load()
+    assert getattr(cfg.guards, field) == expected
+    assert "inf" not in settings.guards_env_text(cfg) and "nan" not in settings.guards_env_text(cfg)
+
+
+def test_bool_never_counts_as_a_number(write_config):
+    write_config("[limiter]\nmax_runs = true\n")
+    assert config.load().limiter.max_runs == 8
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan", "-inf"])
+def test_set_refuses_non_finite_numbers(raw):
+    with pytest.raises(settings.SettingsError, match="expected a number"):
+        settings.set_value("guards.memcap_cap_gb", raw)
+
+
+def test_set_keeps_crlf_line_endings(write_config):
+    p = write_config("")
+    p.write_bytes(b"[disk]\r\nwarn_gb = 100.0  # warn\r\nclean_gb = 50.0\r\n")
+    settings.set_value("disk.warn_gb", "90")
+    settings.set_value("disk.urgent_gb", "10")
+    raw = p.read_bytes()
+    assert b"warn_gb = 90.0" in raw and b"urgent_gb = 10.0" in raw
+    assert raw.count(b"\n") == raw.count(b"\r\n")
+    assert config.load().disk.warn_gb == 90.0
+
+
+def test_set_refuses_to_edit_inside_a_multi_line_value(write_config):
+    p = write_config('[disk]\nworktree_roots = [\n  "~/a",\n]\n')
+    before = p.read_text()
+    with pytest.raises(settings.SettingsError, match=r"edit .* by hand"):
+        settings.set_value("disk.worktree_roots", '["~/b"]')
+    assert p.read_text() == before
+
+
+def test_set_leaves_no_temporary_files(write_config):
+    p = write_config("[disk]\nwarn_gb = 100.0\n")
+    settings.set_value("disk.warn_gb", "90")
+    assert not [f.name for f in p.parent.iterdir() if f.name.endswith(".tmp")]
+
+
+def test_set_turns_an_unexpected_error_into_a_message(write_config, monkeypatch):
+    write_config("[disk]\nwarn_gb = 100.0\n")
+    monkeypatch.setattr(settings, "_edit", lambda *a: 1 / 0)
+    with pytest.raises(settings.SettingsError, match=r"could not change disk\.warn_gb"):
+        settings.set_value("disk.warn_gb", "90")
+
+
+def test_interval_environment_overrides_are_not_reported_as_invalid(write_config, monkeypatch):
+    write_config("[collect]\nhost_interval_s = 5.0\n")
+    monkeypatch.setenv("AGENTPROF_INTERVAL_HOST", "0.5")
+    assert settings.check() == []
+    settings.set_value("collect.host_interval_s", "10")  # not refused as "would fall back"
+    assert config.load(apply_env=False).collect.host_interval_s == 10.0
+
+
+def test_reload_tracks_outcome_rules_for_restart(write_config):
+    p = write_config(BASE)
+    c, _ = _collector()
+    try:
+        _touch(p, BASE + "[outcome]\ninfra_exit_codes = [126, 127, 99]\n")
+        c.cycle()
+        assert c.settings_status["after_restart"] == ["outcome"]
+    finally:
+        c.close()
+
+
+def test_deleting_the_file_means_defaults_and_is_logged(write_config):
+    p = write_config(BASE + "[guards]\nbuild_max_dotnet = 2\n")
+    c, _ = _collector()
+    try:
+        p.unlink()
+        c.cycle()
+        assert c.cfg.guards.build_max_dotnet == 3
+        assert _settings_log(c)[-1][1] == "settings file removed; defaults in force"
+        assert "BUILD_MAX_DOTNET=3" in settings.guards_env_path().read_text()
+    finally:
+        c.close()
+
+
+def test_collector_starts_on_defaults_when_the_file_is_broken(write_config):
+    write_config("[guards\nbuild_max_dotnet = 1\n")
+    cfg, error = config.load_safe()
+    assert error and cfg.guards.build_max_dotnet == 3
+    cfg.collect.docker_enabled = False
+    c = Collector(cfg)
+    sent: list = []
+    c.settings_notify_fn = lambda t, m: sent.append((t, m))
+    c.open()
+    try:
+        assert c.settings_status["error"] and len(sent) == 1
+        assert _settings_log(c)[0][0] == "error"
+        c.cycle()  # unchanged broken file: no second banner
+        assert len(sent) == 1
+    finally:
+        c.close()
+
+
+def test_startup_reports_problems_in_the_file(write_config):
+    write_config(BASE + "[guards]\nbuild_max_node = 0\n")
+    c, _ = _collector()
+    try:
+        assert c.settings_status["problems"] == [
+            "guards.build_max_node: 0 is not valid here; using 4 instead"
+        ]
+        c.cycle()  # the status file is written at the end of a cycle
+        assert "guards.build_max_node: 0 is not valid here" in ap("status").stdout
+    finally:
+        c.close()
+
+
+def test_cli_explains_a_broken_file_instead_of_a_traceback(write_config):
+    write_config("[disk\n")
+    r = ap("incidents")
+    assert r.returncode == 1 and "not valid TOML" in r.stderr and "Traceback" not in r.stderr
+    assert "showing the defaults" in ap("settings").stdout
+
+
+def test_every_guard_setting_has_help_text():
+    reg = settings.registry()
+    for section, key in config.GUARD_ENV.values():
+        assert reg[f"{section}.{key}"].help, f"{section}.{key}"

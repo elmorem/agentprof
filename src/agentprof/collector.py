@@ -174,10 +174,7 @@ class Collector:
             rebuilt = self.ingester.rebuild_from_archive()
             store.log("info", "service", "rebuilt jobs from archived spool", {"files": rebuilt})
         store.log("info", "service", "collector started", {"pid": os.getpid()})
-        if settings.write_guards_env(self.cfg):
-            store.log(
-                "info", "settings", "wrote guards.env", {"path": str(settings.guards_env_path())}
-            )
+        self._settings_at_start()
         try:
             done = incidents.backfill_once(store, self.cfg)
             if done is not None:
@@ -693,11 +690,67 @@ class Collector:
         self.last_prune_mono = mono_ns
         prune(self.store, self.cfg, ingester=self.ingester)
 
+    def _settings_at_start(self) -> None:
+        """Report the settings file's state at start and write guards.env. A file that does not
+        parse means the collector runs on defaults (``cli`` loads it with ``load_safe``)."""
+        assert self.store is not None
+        data, error = settings.read_toml(paths.config_path())
+        if error:
+            self._settings_broken(error)
+        else:
+            self.settings_status["problems"] = settings.check_data(data)[:20] if data else []
+            if self.settings_status["problems"]:
+                self.store.log("warn", "settings", "settings file has problems",
+                               {"problems": self.settings_status["problems"]})  # fmt: skip
+        self._write_guards_env(first=True)
+
+    def _settings_broken(self, error: str) -> None:
+        assert self.store is not None
+        self.settings_status["error"] = error[:300]
+        self.store.log(
+            "error",
+            "settings",
+            "settings file not loaded; keeping the last good settings",
+            {"error": error[:300]},
+        )
+        try:
+            self.settings_notify_fn(
+                "agentprof settings not loaded",
+                "config.toml has an error; the last good settings stay in force. "
+                "Run `agentprof settings check`.",
+            )
+        except Exception:
+            self.selfmon.fail("notify")
+
+    def _write_guards_env(self, *, first: bool = False) -> str:
+        """Write guards.env; log the outcome, and at start any limit that differs from the
+        guards' built-in defaults (a stale [limiter] value now sets pytest-guard's limit)."""
+        assert self.store is not None
+        result = settings.write_guards_env(self.cfg)
+        self.settings_status["guards_env"] = result
+        if result == "error":
+            self.selfmon.fail("settings")
+            self.store.log("error", "settings", "could not write guards.env",
+                           {"path": str(settings.guards_env_path())})  # fmt: skip
+        elif first:
+            differ = settings.guards_differing_from_defaults(self.cfg)
+            self.store.log(
+                "warn" if differ else "info",
+                "settings",
+                "guard limits" + (" differ from the guards' defaults" if differ else ""),
+                {"guards_env": result, "differ": {k: list(v) for k, v in differ.items()}},
+            )
+        return result
+
     def _maybe_reload_settings(self) -> None:
         """Reload config.toml when it changed. Sections in ``settings.LIVE_SECTIONS`` apply at
         once (and guards.env is rewritten); changes elsewhere are listed as waiting for a
         restart. A file that does not parse is refused: the last good settings stay in force,
-        and the log, the status file and one banner per broken version say so."""
+        and the log, the status file and one banner per broken version say so. A deleted file
+        means the defaults. Never raises: a reload failure costs the reload, not the cycle.
+
+        Live sections are swapped as whole objects, so code that uses one must read it through
+        ``self.cfg.<section>`` each time, never keep a reference from start-up."""
         assert self.store is not None
         path = paths.config_path()
         sig = _file_sig(path)
@@ -705,52 +758,43 @@ class Collector:
             return
         self._settings_sig = sig
         try:
-            new = config_mod.load(path)
-        except Exception as exc:
-            msg = repr(exc)[:300]
-            self.settings_status["error"] = msg
+            data, error = settings.read_toml(path)
+            if error:
+                self._settings_broken(error)
+                return
+            new = config_mod.from_data(data, str(path) if data is not None else None)
+            problems = settings.check_data(data) if data else []
+            old = settings.flat(self.cfg)
+            fresh = settings.flat(new)
+            # Non-live sections of self.cfg still hold the values the collector started with,
+            # so this lists every change waiting for a restart, and drops one that was reverted.
+            changed = sorted(k for k in fresh if not settings.same(old[k], fresh[k]))
+            applied = [k for k in changed if k.split(".", 1)[0] in settings.LIVE_SECTIONS]
+            after_restart = [k for k in changed if k not in applied]
+            for section in settings.LIVE_SECTIONS:
+                setattr(self.cfg, section, getattr(new, section))
+            self.settings_status = {
+                "error": None,
+                "loaded_utc": clock.utc_now(),
+                "after_restart": after_restart,
+                "problems": problems[:20],
+            }
+            result = self._write_guards_env()
             self.store.log(
-                "error",
+                "warn" if problems else "info",
                 "settings",
-                "settings file not loaded; keeping the last good settings",
-                {"error": msg},
-            )
-            try:
-                self.settings_notify_fn(
-                    "agentprof settings not loaded",
-                    "config.toml has an error; the last good settings stay in force. "
-                    "Run `agentprof settings check`.",
-                )
-            except Exception:
-                self.selfmon.fail("notify")
-            return
-        old = settings.flat(self.cfg)
-        fresh = settings.flat(new)
-        # Non-live sections of self.cfg still hold the values the collector started with, so
-        # this lists every change waiting for a restart, and drops one that was reverted.
-        changed = sorted(k for k in fresh if not settings.same(old[k], fresh[k]))
-        applied = [k for k in changed if k.split(".", 1)[0] in settings.LIVE_SECTIONS]
-        after_restart = [k for k in changed if k not in applied]
-        for section in settings.LIVE_SECTIONS:
-            setattr(self.cfg, section, getattr(new, section))
-        try:
-            problems = settings.check(path)
+                "settings file removed; defaults in force" if data is None else "settings reloaded",
+                {"applied": applied, "after_restart": after_restart, "problems": problems[:20],
+                 "guards_env": result},
+            )  # fmt: skip
         except Exception as exc:
-            problems = [f"check failed: {exc!r}"[:200]]
-        self.settings_status = {
-            "error": None,
-            "loaded_utc": clock.utc_now(),
-            "after_restart": after_restart,
-            "problems": problems[:20],
-        }
-        rewrote = settings.write_guards_env(self.cfg)
-        self.store.log(
-            "warn" if problems else "info",
-            "settings",
-            "settings reloaded",
-            {"applied": applied, "after_restart": after_restart, "problems": problems[:20],
-             "guards_env_rewritten": rewrote},
-        )  # fmt: skip
+            self.selfmon.fail("settings")
+            self.settings_status["error"] = f"reload failed: {exc!r}"[:300]
+            try:
+                self.store.log("error", "settings", "settings reload failed",
+                               {"error": repr(exc)[:300]})  # fmt: skip
+            except Exception:
+                pass
 
     def _write_status(self, cov: dict) -> None:
         status = {

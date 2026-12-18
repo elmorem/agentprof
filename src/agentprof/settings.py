@@ -13,10 +13,14 @@ of TOML.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
+import math
 import os
 import re
 import shutil
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass, fields, is_dataclass
@@ -121,8 +125,8 @@ def same(a, b) -> bool:
 def describe(cfg: config.Config | None = None, path: Path | None = None) -> list[dict]:
     """One row per setting: key, value in force, default, whether the file sets it, help."""
     path = path or paths.config_path()
-    cfg = cfg or config.load(path)
-    data = _read_toml(path)[0] or {}
+    cfg = cfg or config.load_safe(path)[0]
+    data = read_toml(path)[0] or {}
     rows = []
     for s in registry().values():
         value = get_value(cfg, s.key)
@@ -148,11 +152,17 @@ def describe(cfg: config.Config | None = None, path: Path | None = None) -> list
 def check(path: Path | None = None) -> list[str]:
     """Problems in the settings file; an empty list means it is fine."""
     path = path or paths.config_path()
-    data, error = _read_toml(path)
+    data, error = read_toml(path)
     if error:
         return [error]
     if data is None:
         return []
+    return check_data(data)
+
+
+def check_data(data: dict) -> list[str]:
+    """Problems in already-parsed settings: unknown names, and values that validation replaces
+    with defaults. Compared without the AGENTPROF_INTERVAL_* overrides, which are not errors."""
     problems = []
     reg = registry()
 
@@ -173,7 +183,7 @@ def check(path: Path | None = None) -> list[str]:
             walk(v, k)
         else:
             problems.append(f"[{k}]: unknown section (ignored)")
-    cfg = config.load(path)
+    cfg = config.from_data(data, None, apply_env=False)
     for s in reg.values():
         try:
             raw = _raw_value(data, s.key)
@@ -187,7 +197,7 @@ def check(path: Path | None = None) -> list[str]:
     return problems
 
 
-def _read_toml(path: Path) -> tuple[dict | None, str | None]:
+def read_toml(path: Path) -> tuple[dict | None, str | None]:
     """(data, None), (None, None) when the file is absent, or (None, error message)."""
     try:
         with open(path, "rb") as fh:
@@ -214,7 +224,9 @@ def parse_value(raw: str, default):
     elif isinstance(default, int):
         ok = isinstance(value, int) and not isinstance(value, bool)
     elif isinstance(default, float):
-        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        ok = (
+            isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        )
         value = float(value) if ok else value
     elif isinstance(default, str):
         ok = isinstance(value, str)
@@ -244,13 +256,42 @@ def set_value(key: str, raw: str, path: Path | None = None) -> dict:
         raise SettingsError(f"no setting called {key}{hint}")
     s = reg[key]
     value = parse_value(raw, s.default)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path):
+        try:
+            backup, old = _replace_value(path, s, value)
+        except SettingsError:
+            raise
+        except Exception as exc:  # an odd file must give a message, not a traceback
+            raise SettingsError(f"could not change {key}: {exc!r}; nothing changed") from exc
+    write_guards_env(config.load_safe(path)[0])
+    return {"key": key, "old": old, "new": value, "backup": backup, "live": s.live}
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    """Serialize read-edit-replace of the settings file between concurrent `settings set`s."""
+    fd = os.open(path.with_name(path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _replace_value(path: Path, s: Setting, value) -> tuple[Path | None, object]:
+    """The edit itself, under the lock. Returns (backup, old value)."""
+    key = s.key
     exists = path.exists()
-    text = path.read_text(encoding="utf-8") if exists else config.DEFAULT_TOML
     if exists:
-        error = _read_toml(path)[1]
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()  # newline="": CRLF files stay CRLF
+        data, error = read_toml(path)
         if error:
             raise SettingsError(f"{error}; fix it first (see `agentprof settings check`)")
-    old = get_value(config.load(path), key)
+    else:
+        text, data = config.DEFAULT_TOML, None
+    old = get_value(config.from_data(data, None, apply_env=False), key)
     new_text = _edit(text, s.section, s.leaf, _format(value))
     try:
         new_data = tomllib.loads(new_text)
@@ -261,25 +302,39 @@ def set_value(key: str, raw: str, path: Path | None = None) -> dict:
     except KeyError:
         written = None
     if not same(written, value):
-        raise SettingsError(f"could not edit {key} safely; edit {path} by hand")
-    tmp = path.with_name(path.name + ".tmp")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp.write_text(new_text, encoding="utf-8")
+        raise SettingsError(
+            f"could not edit {key} safely (a multi-line value or an unusual layout near it); "
+            f"edit {path} by hand"
+        )
+    effective = get_value(config.from_data(new_data, None, apply_env=False), key)
+    if not same(effective, value):
+        raise SettingsError(
+            f"{_format(value)} is not a valid value for {key} "
+            f"(it would fall back to {_format(effective)}); nothing changed"
+        )
+    backup = _backup(path) if exists else None
+    _atomic_write(path, new_text, mode_from=path if exists else None)
+    return backup, old
+
+
+def _atomic_write(
+    path: Path, text: str, *, mode_from: Path | None = None, mode: int = 0o644
+) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        effective = get_value(config.load(tmp), key)
-        if not same(effective, value):
-            raise SettingsError(
-                f"{_format(value)} is not a valid value for {key} "
-                f"(it would fall back to {_format(effective)}); nothing changed"
-            )
-        backup = _backup(path) if exists else None
-        if exists:
-            shutil.copymode(path, tmp)
-        tmp.replace(path)
-    finally:
-        tmp.unlink(missing_ok=True)
-    write_guards_env(config.load(path))
-    return {"key": key, "old": old, "new": value, "backup": backup, "live": s.live}
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode_from is not None:
+            shutil.copymode(mode_from, tmp)
+        else:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 def _split_comment(rest: str) -> tuple[str, str]:
@@ -304,6 +359,7 @@ def _split_comment(rest: str) -> tuple[str, str]:
 
 def _edit(text: str, section: str, leaf: str, literal: str) -> str:
     """Set ``leaf = literal`` in ``[section]``: replace the line, add it, or add the section."""
+    eol = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
     header = re.compile(r"^\s*\[\s*([A-Za-z0-9_.\-\"' ]+?)\s*\]\s*(#.*)?$")
     start = None
@@ -313,8 +369,8 @@ def _edit(text: str, section: str, leaf: str, literal: str) -> str:
             start = i
             break
     if start is None:
-        body = "\n".join(lines).rstrip("\n")
-        return f"{body}\n\n[{section}]\n{leaf} = {literal}\n"
+        body = eol.join(lines).rstrip("\r\n")
+        return f"{body}{eol}{eol}[{section}]{eol}{leaf} = {literal}{eol}"
     end = len(lines)
     for j in range(start + 1, len(lines)):
         if lines[j].lstrip().startswith("["):
@@ -332,11 +388,11 @@ def _edit(text: str, section: str, leaf: str, literal: str) -> str:
                 column = len(lines[j]) - len(comment)
                 head += " " * max(1, column - len(head)) + comment
             lines[j] = head
-            return "\n".join(lines) + "\n"
+            return eol.join(lines) + eol
         if re.match(r"^\s*[A-Za-z0-9_\"'-]+\s*=", lines[j]):
             last_kv = j
     lines.insert(last_kv + 1, f"{leaf} = {literal}")
-    return "\n".join(lines) + "\n"
+    return eol.join(lines) + eol
 
 
 def _backup(path: Path) -> Path:
@@ -399,36 +455,56 @@ def guards_env_path() -> Path:
     return paths.home() / "guards.env"
 
 
+GUARDS_ENV_FORMAT = 1
+
+
 def guards_env_text(cfg: config.Config) -> str:
     lines = [
+        f"# format: {GUARDS_ENV_FORMAT}",
         "# Written by agentprof from config.toml. Change these with",
         "# `agentprof settings set <section>.<key> <value>`; edits here are overwritten.",
-        "# An environment variable of the same name still wins for one command.",
+        "# An environment variable of the same name still wins for one command. While agentprof",
+        "# is stopped the guards keep these values; without this file they use their own defaults.",
     ]
-    for name, (section, key) in config.GUARD_ENV.items():
-        value = getattr(getattr(cfg, section), key)
-        text = str(int(value)) if float(value).is_integer() else f"{float(value):g}"
-        lines.append(f"{name}={text}")
+    for name, value in guard_values(cfg).items():
+        lines.append(f"{name}={value}")
     return "\n".join(lines) + "\n"
 
 
-def write_guards_env(cfg: config.Config) -> bool:
-    """Write guards.env if its content changed. Returns True when the file was (re)written."""
+def guard_values(cfg: config.Config) -> dict[str, str]:
+    """guards.env name -> value as written (whole numbers without a decimal point)."""
+    out = {}
+    for name, (section, key) in config.GUARD_ENV.items():
+        value = getattr(getattr(cfg, section), key)
+        out[name] = str(int(value)) if float(value).is_integer() else f"{float(value):g}"
+    return out
+
+
+def guards_differing_from_defaults(cfg: config.Config) -> dict[str, tuple[str, str]]:
+    """guards.env names whose value is not the guard's built-in default: name -> (value, default).
+    The guards' own defaults are the same as agentprof's."""
+    now, default = guard_values(cfg), guard_values(config.Config())
+    return {k: (now[k], default[k]) for k in now if now[k] != default[k]}
+
+
+def write_guards_env(cfg: config.Config) -> str:
+    """Write guards.env when its content changed: "written", "unchanged" or "error"."""
     path = guards_env_path()
     text = guards_env_text(cfg)
     try:
         if path.exists() and path.read_text(encoding="utf-8") == text:
-            return False
+            return "unchanged"
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.chmod(tmp, 0o644)
-        tmp.replace(path)
-        return True
+        _atomic_write(path, text, mode=0o644)
+        return "written"
     except OSError:
-        return False
+        return "error"
 
 
 def flat(cfg: config.Config) -> dict[str, object]:
-    """Every setting's value in force, by dotted key."""
-    return {k: get_value(cfg, k) for k in registry()}
+    """Every setting's value in force, by dotted key, plus the outcome rules and extra
+    categories (whole tables, which are not settings with defaults of their own)."""
+    out = {k: get_value(cfg, k) for k in registry()}
+    out["outcome"] = cfg.outcome
+    out["categories.extra"] = cfg.categories_extra
+    return out

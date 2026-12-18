@@ -80,7 +80,10 @@ def cmd_doctor(a) -> int:
 def cmd_start(a) -> int:
     from agentprof import collector, config, paths, service
 
-    cfg = config.load()
+    cfg, error = config.load_safe()
+    if error:
+        print(f"warning: {error}\n  the collector runs on default settings until this is fixed "
+              "(`agentprof settings check`)", file=sys.stderr)  # fmt: skip
     config.write_default()
     collector.clear_crash_state()
     if a.foreground:
@@ -102,7 +105,10 @@ def cmd_stop(_a) -> int:
 def cmd_collect(a) -> int:
     from agentprof import collector, config
 
-    return collector.run_collector(config.load(), duration_s=a.duration, max_cycles=a.max_cycles)
+    # A settings file that does not parse must not stop the collector (a LaunchAgent restart
+    # loop): run on defaults; the collector reports the error in its log, status and a banner.
+    cfg, _error = config.load_safe()
+    return collector.run_collector(cfg, duration_s=a.duration, max_cycles=a.max_cycles)
 
 
 def cmd_status(a) -> int:
@@ -610,6 +616,9 @@ def cmd_settings(a) -> int:
         print(json.dumps(rows, indent=2, default=str))
         return 0
     print(f"# settings file: {paths.config_path()}")
+    error = settings.read_toml(paths.config_path())[1]
+    if error:
+        print(f"# {error}\n# showing the defaults; fix the file (`agentprof settings check`)")
     section = None
     for r in rows:
         sec = r["key"].rsplit(".", 1)[0]
@@ -767,7 +776,19 @@ def main(argv: list[str] | None = None) -> int:
         return _run_fast(argv[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args) or 0)
+    import tomllib
+
+    try:
+        return int(args.func(args) or 0)
+    except tomllib.TOMLDecodeError as exc:
+        from agentprof import paths
+
+        print(
+            f"agentprof: {paths.config_path()} is not valid TOML ({exc}); "
+            "fix it (see `agentprof settings check`)",
+            file=sys.stderr,
+        )
+        return 1
 
 
 if __name__ == "__main__":
