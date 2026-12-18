@@ -256,6 +256,32 @@ def age(main: Path, name: str, when: float = MONTH_AGO) -> None:
             os.utime(gd / f, (when, when))
 
 
+def test_last_reflog_epoch_reads_the_entry_time_not_the_file_date(tmp_path):
+    z = "0" * 40
+    log = tmp_path / "HEAD"
+    log.write_text(
+        f"{z} {'a' * 40} A B <a@x> 1700000000 -0800\tcommit: one\n"
+        f"{'a' * 40} {'b' * 40} A <b@x> 1700000500 +0000\trebase (finish): returning to x\n\n"
+    )
+    os.utime(log, (time.time(), time.time()))  # housekeeping touched the file just now
+    assert cleanup._last_reflog_epoch(log) == 1700000500.0
+    assert cleanup._last_reflog_epoch(tmp_path / "missing") is None
+    log.write_text("not a reflog line\n")
+    assert cleanup._last_reflog_epoch(log) is None
+
+
+def test_activity_falls_back_to_file_dates_without_a_readable_reflog(tmp_path):
+    (tmp_path / "HEAD").write_text("ref: refs/heads/x\n")
+    os.utime(tmp_path / "HEAD", (1700000000, 1700000000))
+    assert cleanup._activity_epoch(tmp_path, None) == 1700000000.0
+    assert cleanup._activity_epoch(tmp_path, 1800000000.0) == 1800000000.0
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / "HEAD").write_text(f"{'0' * 40} {'a' * 40} A <a@x> 1600000000 +0000\tx\n")
+    # A readable entry wins over HEAD's newer file date, and the index is never consulted.
+    (tmp_path / "index").write_text("")
+    assert cleanup._activity_epoch(tmp_path, None) == 1600000000.0
+
+
 class Box:
     value: list[str] | None = []
 
@@ -284,7 +310,8 @@ def repo(tmp_path, busy_dirs):
     git("commit", "-m", "init", cwd=main)
     git("push", "origin", "HEAD:main", cwd=main)
 
-    def wt(name, *, push=True, dirty=False, unpushed=False, date=OLD, aged=True, files=()):
+    def wt(name, *, push=True, dirty=False, unpushed=False, date=OLD, aged=True, files=(),
+           checkout=None):  # fmt: skip
         git("worktree", "add", "-b", name, str(root / name), cwd=main)
         p = root / name
         (p / name).write_text(name)
@@ -301,6 +328,9 @@ def repo(tmp_path, busy_dirs):
         for f in files:
             (p / f).parent.mkdir(parents=True, exist_ok=True)
             (p / f).write_text("x")
+        if checkout:  # switch away and back at ``checkout``: two reflog entries dated then
+            git("checkout", "-q", "--detach", cwd=p, date=checkout)
+            git("checkout", "-q", name, cwd=p, date=checkout)
         if aged:
             age(main, name)
         return p
@@ -310,7 +340,11 @@ def repo(tmp_path, busy_dirs):
     wt("ahead", unpushed=True)
     wt("never-pushed", push=False)
     wt("recent-commit", date=time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime()))
-    wt("fresh-checkout", aged=False)  # old commit, but checked out just now
+    now = time.strftime("%Y-%m-%dT%H:%M:%S+0000", time.gmtime())
+    wt("fresh-checkout", aged=False, checkout=now)  # old commit, but checked out just now
+    # Old commit and old reflog entries, but housekeeping (git gc / reflog expire / status)
+    # just rewrote logs/HEAD, HEAD and index: file dates alone must not make it look active.
+    wt("rewritten-reflog", aged=False)
     wt("has-env", files=[".env"])
     wt("has-db", files=["data/local.sqlite"])
     wt("kept")
@@ -340,6 +374,7 @@ def test_only_old_clean_pushed_unused_unpinned_worktrees_are_candidates(repo, bu
     assert found["never-pushed"].reasons == ["1 unpushed commit(s)"]
     assert found["recent-commit"].reasons == ["recent activity"]
     assert found["fresh-checkout"].reasons == ["recent activity"]
+    assert found["rewritten-reflog"].reasons == []
     assert found["has-env"].reasons == ["ignored files: .env"]
     assert found["has-db"].reasons == ["ignored files: data/"]
     assert found["kept"].reasons == ["on keep list"]
@@ -428,15 +463,15 @@ def test_cli_worktrees_dry_run_then_yes(repo, busy_dirs, monkeypatch, capsys):
     monkeypatch.setenv("AGENTPROF_CONFIG", str(cfg_file))
     assert cli.main(["cleanup", "--worktrees", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "1 can be removed" in out and "done-old" in out and "3 on keep list" in out
+    assert "2 can be removed" in out and "done-old" in out and "3 on keep list" in out
     assert "2 ignored files" in out and "not detected" in out
     assert (repo / "done-old").exists()
     monkeypatch.setattr("builtins.input", lambda _p: "n")
     assert cli.main(["cleanup", "--worktrees"]) == 0
     assert "nothing removed" in capsys.readouterr().out and (repo / "done-old").exists()
     assert cli.main(["cleanup", "--worktrees", "--yes"]) == 0
-    assert "removed 1 worktree(s)" in capsys.readouterr().out
-    assert not (repo / "done-old").exists()
+    assert "removed 2 worktree(s)" in capsys.readouterr().out
+    assert not (repo / "done-old").exists() and not (repo / "rewritten-reflog").exists()
 
 
 def test_cli_cache_dry_run(monkeypatch, capsys, tools):

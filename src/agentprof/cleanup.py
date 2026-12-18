@@ -341,15 +341,45 @@ def _gitdir(wt: Path) -> Path | None:
     return gd if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git" else None
 
 
+def _last_reflog_epoch(path: Path) -> float | None:
+    """Time written on the last entry of a reflog (``<old> <new> <name> <email> <epoch> <tz>\\t<msg>``);
+    ``None`` if the file is missing or its last line does not parse."""
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        if line.strip():
+            parts = line.split("\t", 1)[0].rsplit(" ", 2)
+            if len(parts) == 3 and parts[1].isdigit():
+                return float(parts[1])
+            return None
+    return None
+
+
 def _activity_epoch(gitdir: Path, commit_ct: float | None) -> float | None:
-    """Newest of the last commit and the worktree's own HEAD, reflog and index changes, so a
-    worktree checked out yesterday on an old commit counts as active."""
+    """Newest of the last commit and the last entry in the worktree's own HEAD reflog, so a
+    worktree checked out yesterday on an old commit counts as active.
+
+    Reads the time written on the reflog entry, not file dates: git housekeeping (``git gc``,
+    ``git reflog expire``) rewrites every worktree's ``logs/HEAD`` without adding an entry, and
+    ``git status`` rewrites ``index``. On 2026-12-09 one such pass at 17:17 UTC gave 485 of 818
+    worktrees a fresh file date, so none looked old enough to offer while the disk was at urgent.
+    Staged or edited files are caught by the uncommitted-changes check instead. Falls back to
+    the HEAD and reflog file dates only when the reflog has no readable entry."""
     times = [commit_ct] if commit_ct is not None else []
-    for name in ("HEAD", "logs/HEAD", "index"):
-        try:
-            times.append((gitdir / name).stat().st_mtime)
-        except OSError:
-            pass
+    entry = _last_reflog_epoch(gitdir / "logs" / "HEAD")
+    if entry is not None:
+        times.append(entry)
+    else:
+        for name in ("HEAD", "logs/HEAD"):
+            try:
+                times.append((gitdir / name).stat().st_mtime)
+            except OSError:
+                pass
     return max(times) if times else None
 
 
