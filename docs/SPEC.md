@@ -64,7 +64,7 @@ Python 3.11+, dependencies: `psutil` (>= 7.2; 8.x supported) only. Docker stats 
 
 ### A.4 Bounded scope reminders for the implementer
 
-- No scheduler, no queue, no remote execution, no auto-scaling of the pytest limit, no process killing, no resource limits changed. agentprof observes; it never acts.
+- No scheduler, no queue, no remote execution, no auto-scaling of the pytest limit, no killing of anyone's work. agentprof observes; since 2026-12-18 it also takes a few narrow, recorded actions (the steward: restart `fseventsd` under memory pressure, restore the docker context), each off / dry-run / on in the settings with a cooldown and a daily cap (plan: `docs/plans/2026-12-18-active-management.md`).
 - Phase 1 = discovery + host/process collector + job lifecycle. Phase 2 = Docker attribution + reports + hardening. Phase 3 = one-week pilot. Remote execution is a *future experiment informed by this data*, not a component.
 - Job IDs, event types, and the schema are designed so a future remote executor can emit the same events from another host (`host_id` is a first-class column everywhere).
 

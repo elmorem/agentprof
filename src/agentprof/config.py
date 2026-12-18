@@ -216,6 +216,56 @@ class DiskConfig:
     session_dirs: list[str] = field(default_factory=lambda: ["~/.claude/sessions"])
 
 
+MODES = ("off", "dry-run", "on")
+
+
+@dataclass
+class FseventsdAction:
+    """Restart fseventsd when it has grown past ``over_gb`` and memory pressure has been at
+    warning or worse for ``pressure_minutes``. Needs the sudoers rule for exactly
+    ``/usr/bin/killall fseventsd``; without it the action fails and notifies instead."""
+
+    mode: str = "dry-run"  # off | dry-run (log and notify only) | on
+    over_gb: float = 3.0
+    pressure_minutes: float = 10.0
+    cooldown_min: float = 120.0
+    max_per_day: int = 3
+
+
+@dataclass
+class DockerContextAction:
+    """Switch the docker CLI back to ``context`` when something (usually a Docker Desktop
+    launch) changed it, once ``context`` answers and no test run is active."""
+
+    mode: str = "dry-run"  # off | dry-run | on
+    context: str = "dockerbox"
+    check_every_s: float = 60.0
+    cooldown_min: float = 15.0
+    max_per_day: int = 10
+
+
+@dataclass
+class SpotlightCheck:
+    """Check that Spotlight leaves these folders alone. Report only: excluding a folder needs
+    System Settings > Spotlight > Search Privacy (macOS ignores .metadata_never_index)."""
+
+    mode: str = "on"  # off | on
+    exclude: list[str] = field(default_factory=lambda: ["~/_code/duxre"])
+    check_every_h: float = 6.0
+
+
+@dataclass
+class StewardConfig:
+    """Actions agentprof takes on its own (see steward.py). ``agentprof steward off`` stops
+    them all at once, even when config.toml is broken. Each action has a mode, a cooldown
+    and a daily cap; every decision is recorded (``agentprof actions``)."""
+
+    notify: bool = True
+    fseventsd: FseventsdAction = field(default_factory=FseventsdAction)
+    docker_context: DockerContextAction = field(default_factory=DockerContextAction)
+    spotlight: SpotlightCheck = field(default_factory=SpotlightCheck)
+
+
 @dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
@@ -252,6 +302,7 @@ class Config:
     watch: WatchConfig = field(default_factory=WatchConfig)
     pileup: PileupConfig = field(default_factory=PileupConfig)
     disk: DiskConfig = field(default_factory=DiskConfig)
+    steward: StewardConfig = field(default_factory=StewardConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -324,6 +375,7 @@ SECTIONS = (
     "watch",
     "pileup",
     "disk",
+    "steward",
     "offload",
     "discovery",
 )
@@ -383,6 +435,7 @@ def from_data(data: dict | None, source: str | None, *, apply_env: bool = True) 
     _validate_pileup(cfg.pileup)
     _validate_disk(cfg.disk)
     _validate_limits(cfg.limiter, cfg.guards)
+    _validate_steward(cfg.steward)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
@@ -486,6 +539,37 @@ def _validate_limits(lim: LimiterConfig, g: GuardsConfig) -> None:
         g.memcap_cap_gb, g.memcap_pressure_cap_gb = dg.memcap_cap_gb, dg.memcap_pressure_cap_gb
 
 
+def _validate_steward(st: StewardConfig) -> None:
+    """Fail closed: an unknown mode means off, never on; bad numbers fall back to defaults."""
+    if not isinstance(st.notify, bool):
+        st.notify = True
+    for action, default in (
+        (st.fseventsd, FseventsdAction()),
+        (st.docker_context, DockerContextAction()),
+        (st.spotlight, SpotlightCheck()),
+    ):
+        allowed = ("off", "on") if isinstance(action, SpotlightCheck) else MODES
+        if action.mode not in allowed:
+            action.mode = "off"
+        for f in fields(action):
+            v, d = getattr(action, f.name), getattr(default, f.name)
+            if isinstance(d, (int, float)) and not isinstance(d, bool):
+                if not _is_num(v) or not math.isfinite(v) or not 0 < v < GUARD_LIMIT_MAX:
+                    setattr(action, f.name, d)
+                elif isinstance(d, int):
+                    setattr(action, f.name, int(v) if float(v).is_integer() else d)
+    dc = st.docker_context
+    if (
+        not isinstance(dc.context, str)
+        or not dc.context
+        or not all(c.isalnum() or c in "-_." for c in dc.context)
+    ):
+        dc.context = DockerContextAction().context
+    if not isinstance(st.spotlight.exclude, list):
+        st.spotlight.exclude = SpotlightCheck().exclude
+    st.spotlight.exclude = [p for p in st.spotlight.exclude if isinstance(p, str) and p]
+
+
 DEFAULT_TOML = """\
 # agentprof configuration. Every key is optional; defaults shown.
 
@@ -581,6 +665,35 @@ notify = true
 worktree_roots = []          # e.g. ["~/code/myrepo"]: folders whose git worktrees may be listed
 worktree_min_age_days = 7.0  # only worktrees with no activity (commit, checkout) for this long
 session_dirs = ["~/.claude/sessions"]  # session files with a "cwd": that folder counts as in use
+
+[steward]
+# Actions agentprof takes on its own. Modes: "off", "dry-run" (log and notify what it would do),
+# "on". `agentprof steward off` stops them all; `agentprof actions` lists what was done.
+notify = true                # macOS notification for each action
+
+[steward.fseventsd]
+# Restart fseventsd (macOS starts a fresh one at once) when it holds memory under pressure.
+# Needs the sudoers rule for exactly `/usr/bin/killall fseventsd` (see README).
+mode = "dry-run"             # off | dry-run | on
+over_gb = 3.0                # restart only when fseventsd holds at least this many GB ...
+pressure_minutes = 10        # ... and memory pressure has been at warning or worse this long
+cooldown_min = 120           # at most one restart per 2 hours
+max_per_day = 3              # and at most this many in 24 hours
+
+[steward.docker_context]
+# Put the docker CLI back on this context when something (a Docker Desktop launch) changed it.
+mode = "dry-run"             # off | dry-run | on
+context = "dockerbox"        # the context that should be in use
+check_every_s = 60           # how often to look
+cooldown_min = 15            # at most one switch per 15 minutes
+max_per_day = 10
+
+[steward.spotlight]
+# Check that Spotlight is not indexing these folders (report only; exclude them in System
+# Settings > Spotlight > Search Privacy, because macOS ignores .metadata_never_index).
+mode = "on"                  # off | on
+exclude = ["~/_code/duxre"]  # folders that should not be indexed
+check_every_h = 6            # how often to check
 
 [outcome]
 infra_exit_codes = [126, 127]

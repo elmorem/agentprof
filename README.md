@@ -5,10 +5,12 @@ Code sessions. It samples host, process and Docker metrics, records the lifecycl
 jobs (pytest runs, builds), and writes Markdown reports that support — or fail to support —
 a second-host decision.
 
-**It observes; it never acts on processes.** No scheduler, no remote execution, no process
-killing, no resource-limit changes, no root, no network. Its one cleanup duty: when the disk
-runs low it clears tool caches that rebuild themselves, and it lists (never removes on its own)
-old git worktrees; see `[disk]` below. The full specification is in
+**It observes; it acts only in a few narrow, recorded ways.** No scheduler, no remote
+execution, no killing of anyone's work, no root daemon, no network. When the disk runs low it
+clears tool caches that rebuild themselves, and it lists (never removes on its own) old git
+worktrees; see `[disk]` below. The steward (`agentprof steward`, below) restarts `fseventsd`
+when it holds memory under pressure and puts the docker CLI back on its chosen context; each
+action is off, dry-run or on in the settings, with a cooldown, a daily cap and a record. The full specification is in
 [`docs/SPEC.md`](docs/SPEC.md); implementation notes and deviations are at its end (§M).
 
 ## Install
@@ -102,7 +104,7 @@ the command at 16 GB or more (`PYTEST_TOTAL_MAX_GB` overrides). Refusals are rec
 `agentprof gate --reason other --source pytest-guard-total`. It fails open if the measurement
 fails.
 
-This is the one piece of the toolkit that acts; agentprof itself still only observes.
+Like the guards, the steward (below) acts; everything else in agentprof only observes.
 
 Because the guard rejects instead of queueing, the cost of the limit is measured from these
 `rejected` events: each is matched to the next job the same Claude session requests (within
@@ -268,6 +270,34 @@ rebuilding, not by pulling.
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
 `AGENTPROF_INTERVAL_PROC`, `AGENTPROF_INTERVAL_DOCKER`, `AGENTPROF_DEBUG=1` (print swallowed
 telemetry errors to stderr).
+
+## Steward: the actions agentprof takes on its own
+
+Plan and reasons: [`docs/plans/2026-12-18-active-management.md`](docs/plans/2026-12-18-active-management.md).
+Each action has a mode in `[steward]`: `off`, `dry-run` (record and notify what it would do;
+the default for a new action) or `on`. Dry-run decisions count against the cooldown and daily
+cap, so a week of dry run shows how often the real action would run.
+
+| Action | When | What |
+|---|---|---|
+| `fseventsd` restart | it holds `over_gb` (3 GB) and memory pressure has been at warning or worse for `pressure_minutes` (10) | `sudo -n /usr/bin/killall fseventsd`; launchd starts a fresh one at once; a minute later agentprof checks a new one is running |
+| docker context | the docker CLI is not on `context` (`dockerbox`), that context answers, and no test run is active | `docker context use dockerbox` |
+| Spotlight check (report only) | every `check_every_h` (6 h) | tells you if Spotlight indexes a folder in `exclude`; add it in System Settings > Spotlight > Search Privacy (macOS ignores `.metadata_never_index`) |
+
+```sh
+agentprof steward                                  # modes at a glance; `steward off` stops all actions
+agentprof settings set steward.fseventsd.mode on   # from dry-run to the real thing
+agentprof actions --days 7                         # what was done, or would have been
+```
+
+`steward off` writes `steward.off` in the data folder: a file, not a setting, so it works even
+when `config.toml` is broken. Every decision is a row in the `action` table with the readings
+that triggered it and the settings in force; exports redact it.
+
+The `fseventsd` restart needs one sudoers line, which you add yourself (agentprof never asks for
+more): `markelmore ALL=(root) NOPASSWD: /usr/bin/killall fseventsd` in
+`/etc/sudoers.d/agentprof-fseventsd` (mode 440, checked with `visudo -cf` first). Without it the
+action fails at once (`sudo -n`) and notifies you to run `sudo killall fseventsd` yourself.
 
 ## Measured on this machine (2026-10-31, `agentprof doctor --overhead`)
 
