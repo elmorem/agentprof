@@ -15,6 +15,7 @@ in memory only: after a collector restart, a daemon still over its line warns ag
 from __future__ import annotations
 
 import copy
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -56,6 +57,9 @@ class DaemonWatch:
         self.floor_gb = round(floor_mb / 1024, 2)
         self.state: dict[tuple[int, int], _Watched] = {}
         self._undo: dict[tuple[int, int], _Watched] | None = None
+        # time.monotonic() of the last good reading, so a user of the snapshot can tell a
+        # current size from one left over while system sampling fails
+        self.last_observed: float | None = None
 
     def escalate_bytes(self, fraction: float = 0.25) -> dict[str, int]:
         """Resident size per watched name at which the sampler should also read footprint."""
@@ -70,6 +74,7 @@ class DaemonWatch:
         """
         if self._undo is None:
             self._undo = copy.deepcopy(self.state)
+        self.last_observed = time.monotonic()
         seen: set[tuple[int, int]] = set()
         events: list[dict] = []
         for r in recs:

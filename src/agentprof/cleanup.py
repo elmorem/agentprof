@@ -39,7 +39,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agentprof import clock, paths
+from agentprof import clock, paths, procenv
 from agentprof.cleanup_ipc import CleanupLock, Locked, new_run_id, write_inbox
 from agentprof.config import DiskConfig
 from agentprof.sampler.diskwatch import GIB, read_disk
@@ -47,7 +47,7 @@ from agentprof.sampler.diskwatch import GIB, read_disk
 __all__ = ["CleanupLock", "Locked"]  # re-exported for the CLI
 
 # launchd starts the collector with a minimal PATH; tools live in these.
-EXTRA_PATH = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/local/share/dotnet", "~/.local/bin")
+EXTRA_PATH = procenv.EXTRA_PATH
 VSCODE_VSIX = "~/Library/Application Support/Code/CachedExtensionVSIXs"
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -85,29 +85,9 @@ STEPS: tuple[Step, ...] = (
 )  # fmt: skip
 
 
-def _env() -> dict[str, str]:
-    """The caller's environment minus GIT_* (a stray GIT_DIR would point every check at the
-    wrong repository), with the usual tool directories on PATH."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    extra = [os.path.expanduser(p) for p in EXTRA_PATH]
-    env["PATH"] = os.pathsep.join([*extra, env.get("PATH", "/usr/bin:/bin")])
-    return env
-
-
-def which(tool: str) -> str | None:
-    return shutil.which(tool, path=_env()["PATH"])
-
-
-def _run(argv, *, timeout: float, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        list(argv),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        cwd=cwd,
-        env=_env(),
-        stdin=subprocess.DEVNULL,
-    )
+_env = procenv.env
+which = procenv.which
+_run = procenv.run
 
 
 def _ps_args(run: Runner = _run) -> str:

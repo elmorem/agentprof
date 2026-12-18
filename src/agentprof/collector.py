@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from agentprof import cleanup_ipc, clock, paths, settings
+from agentprof import cleanup_ipc, clock, paths, settings, steward
 from agentprof import config as config_mod
 from agentprof.analysis import incidents
 from agentprof.config import Config
@@ -150,6 +150,10 @@ class Collector:
         self._settings_sig = _file_sig(paths.config_path())
         self.settings_status: dict = {"error": None, "after_restart": [], "problems": []}
         self.settings_notify_fn = notify_macos
+        # Reads self.cfg.steward on every step: [steward] is a live section.
+        self.steward = steward.Steward(lambda: self.cfg.steward)
+        self._cycle_gap = False  # this cycle followed a sampling gap (for the steward)
+        self.steward_notify_fn = notify_macos
 
     # ------------------------------------------------------------------ lifecycle
     def acquire_lock(self) -> None:
@@ -175,6 +179,19 @@ class Collector:
             store.log("info", "service", "rebuilt jobs from archived spool", {"files": rebuilt})
         store.log("info", "service", "collector started", {"pid": os.getpid()})
         self._settings_at_start()
+        try:
+            since = clock.utc_from_epoch(time.time() - steward.DAY_S)
+            self.steward.load_history([
+                {"name": r["name"], "mode": r["mode"], "target": r["target"],
+                 "outcome": r["outcome"], "run_id": r["run_id"],
+                 "epoch": clock.parse_utc(r["ts_utc"]),
+                 "reason": json.loads(r["reason_json"] or "{}")}
+                for r in store.actions_since(since)
+            ])  # fmt: skip
+        except Exception as exc:
+            store.log(
+                "error", "steward", "could not load action history", {"error": repr(exc)[:200]}
+            )
         try:
             done = incidents.backfill_once(store, self.cfg)
             if done is not None:
@@ -230,6 +247,7 @@ class Collector:
         t_start = clock.mono_now()
         self.cycles += 1
         gaps = self.drift.check(pair)
+        self._cycle_gap = bool(gaps)
         cov: dict = {"ts_utc": pair.ts_utc, "mono_ns": pair.mono_ns}
 
         # Transaction 1: the host sample, gap lines and a coverage row holding the gaps, before
@@ -394,6 +412,7 @@ class Collector:
             self._deferred_logs.clear()
             self._send_notes()
             self._after_disk_commit()
+            self._steward_step(host_row)
         except Exception as exc:
             store.rollback()
             self.watch.rollback()
@@ -690,6 +709,54 @@ class Collector:
         self.last_prune_mono = mono_ns
         prune(self.store, self.cfg, ingester=self.ingester)
 
+    def _steward_step(self, host_row: dict) -> None:
+        """Steward actions, after the cycle committed. ``step`` is cheap: commands run on the
+        steward's worker thread and their results are recorded here in a later cycle, each
+        decision in its own transaction. A failure here never costs the cycle's sample."""
+        assert self.store is not None
+        observed = self.watch.last_observed
+        try:
+            decisions = self.steward.step(
+                steward.StepContext(
+                    pressure_level=host_row.get("os_pressure_level"),
+                    compressor_bytes=host_row.get("compressor_bytes_u64"),
+                    daemons=self.watch.snapshot(),
+                    daemons_age_s=None if observed is None else time.monotonic() - observed,
+                    gap=self._cycle_gap,
+                )
+            )
+        except Exception as exc:
+            self.selfmon.fail("steward")
+            self.store.log("error", "steward", "steward step failed", {"error": repr(exc)[:300]})
+            return
+        errors, self.steward.errors = self.steward.errors, []
+        for err in errors:
+            self.selfmon.fail("steward")
+            self.store.log("error", "steward", "steward job failed", {"error": err})
+        for d in decisions:
+            try:
+                self.store.begin()
+                row = {k: v for k, v in d.__dict__.items() if k != "note"}
+                self.store.insert_action({"ts_utc": clock.utc_now(), **row})
+                self.store.log(
+                    "warn" if d.outcome in ("failed", "not-verified", "needs-you") else "info",
+                    "steward",
+                    f"{d.name}: {d.outcome}",
+                    {"mode": d.mode, "target": d.target, "run_id": d.run_id,
+                     "reason": d.reason, "result": d.result},
+                )  # fmt: skip
+                self.store.commit()
+            except Exception as exc:
+                self.store.rollback()
+                self.selfmon.fail("steward")
+                self.store.log("error", "steward", "could not record action",
+                               {"name": d.name, "error": repr(exc)[:200]})  # fmt: skip
+            if d.note and self.cfg.steward.notify:
+                try:
+                    self.steward_notify_fn(*d.note)
+                except Exception:
+                    self.selfmon.fail("notify")
+
     def _settings_at_start(self) -> None:
         """Report the settings file's state at start and write guards.env. A file that does not
         parse means the collector runs on defaults (``cli`` loads it with ``load_safe``)."""
@@ -811,6 +878,7 @@ class Collector:
             "watch": self.watch.snapshot(),
             "pileups": self.pileup.snapshot(),
             "settings": self.settings_status,
+            "steward": self.steward.snapshot(),
             "disk": (
                 {
                     **self.disk.snapshot(),

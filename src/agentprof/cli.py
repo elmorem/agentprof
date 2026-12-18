@@ -179,7 +179,40 @@ def cmd_status(a) -> int:
         print(_disk_line(c["disk"]))
     for line in _settings_lines(c.get("settings") or {}):
         print(line)
+    for line in _steward_lines(c.get("steward")):
+        print(line)
     return 0
+
+
+def _steward_lines(st: dict | None) -> list[str]:
+    """``status`` lines for the steward (from the collector's status file)."""
+    if not st:
+        return []
+    if st.get("off"):
+        return ["  steward: OFF (`agentprof steward on` to resume)"]
+    out = []
+    fs = st.get("fseventsd") or {}
+    if fs.get("mode") != "off":
+        line = f"  steward: fseventsd restart {fs.get('mode')}"
+        if fs.get("pressure_minutes"):
+            line += f" · pressure {fs['pressure_minutes']} min"
+        if fs.get("waiting"):
+            line += f" · waiting: {fs['waiting']}"
+        out.append(line)
+    dc = st.get("docker_context") or {}
+    if dc.get("mode") != "off" and dc.get("current"):
+        line = f"  steward: docker context {dc.get('mode')} · on {dc['current']} (want {dc.get('want')})"
+        if dc.get("waiting"):
+            line += f" · waiting: {dc['waiting']}"
+        out.append(line)
+    sp = st.get("spotlight") or {}
+    for path, indexed in (sp.get("paths") or {}).items():
+        if indexed:
+            out.append(
+                f"  steward: Spotlight is indexing {path}; add it in System Settings > "
+                "Spotlight > Search Privacy"
+            )
+    return out
 
 
 def _settings_lines(s: dict) -> list[str]:
@@ -632,6 +665,86 @@ def cmd_settings(a) -> int:
     return 0
 
 
+def cmd_steward(a) -> int:
+    import json
+
+    from agentprof import config, steward
+
+    if a.action == "off":
+        steward.off_file().parent.mkdir(parents=True, exist_ok=True)
+        steward.off_file().write_text("off\n")
+        print(f"steward off: agentprof takes no actions until `agentprof steward on` "
+              f"({steward.off_file()})")  # fmt: skip
+        return 0
+    if a.action == "on":
+        steward.off_file().unlink(missing_ok=True)
+        print("steward on: each action follows its mode in `agentprof settings steward`")
+        return 0
+    cfg, error = config.load_safe()
+    st = cfg.steward
+    rows = {
+        "off": steward.is_off(),
+        "fseventsd": st.fseventsd.mode,
+        "docker_context": st.docker_context.mode,
+        "spotlight": st.spotlight.mode,
+    }
+    if a.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if error:
+        print(f"warning: {error} (showing defaults)")
+    print("steward: " + ("OFF (`agentprof steward on` to resume)" if rows["off"] else "on"))
+    print(f"  fseventsd restart: {st.fseventsd.mode} (over {st.fseventsd.over_gb:g} GB after "
+          f"{st.fseventsd.pressure_minutes:g} min of memory pressure)")  # fmt: skip
+    print(f"  docker context:    {st.docker_context.mode} (keep on {st.docker_context.context})")
+    print(
+        f"  spotlight check:   {st.spotlight.mode} ({', '.join(st.spotlight.exclude) or 'no folders'})"
+    )
+    print("  change with `agentprof settings set steward.<action>.mode on|dry-run|off`")
+    return 0
+
+
+def cmd_actions(a) -> int:
+    import json
+    import time
+
+    from agentprof import clock, paths
+    from agentprof.store import Store
+
+    db = paths.db_path()
+    if not db.exists():
+        print("no database yet", file=sys.stderr)
+        return 1
+    store = Store.open_readonly(db)
+    try:
+        rows = store.actions_since(clock.utc_from_epoch(time.time() - a.days * 86400))
+    finally:
+        store.close()
+    out = [
+        {
+            "ts_utc": r["ts_utc"], "run_id": r["run_id"], "name": r["name"],
+            "target": r["target"], "mode": r["mode"], "outcome": r["outcome"],
+            "duration_ms": r["duration_ms"],
+            "reason": json.loads(r["reason_json"] or "{}"),
+            "result": json.loads(r["result_json"] or "{}"),
+        }
+        for r in rows
+    ]  # fmt: skip
+    if a.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    if not out:
+        print(f"no steward actions in the last {a.days:g} day(s)")
+        return 0
+    for r in out:
+        why = ", ".join(f"{k} {v}" for k, v in r["reason"].items() if v not in (None, ""))
+        target = f" [{r['target']}]" if r["target"] else ""
+        print(
+            f"{r['ts_utc'][:19]}  {r['name']:<18} {r['outcome']:<12} ({r['mode']}){target}  {why}"
+        )
+    return 0
+
+
 # ---------------------------------------------------------------------------- parser
 def build_parser():
     import argparse
@@ -641,8 +754,9 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="agentprof",
         description=(
-            "Local profiling toolkit. It observes and never acts on processes; its one cleanup "
-            "(`agentprof cleanup`) clears rebuildable caches when the disk runs low."
+            "Local profiling toolkit. It observes; its few actions are clearing rebuildable "
+            "caches when the disk runs low and the steward's (`agentprof steward`), each "
+            "with a mode, a cooldown and a record (`agentprof actions`)."
         ),
     )
     p.add_argument("--version", action="version", version=f"agentprof {__version__}")
@@ -758,6 +872,16 @@ def build_parser():
     s.add_argument("--changed", action="store_true", help="only settings not at their default")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_settings)
+
+    s = sub.add_parser("steward", help="actions agentprof takes on its own: status, on, off")
+    s.add_argument("action", nargs="?", default="status", choices=["status", "on", "off"])
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_steward)
+
+    s = sub.add_parser("actions", help="what the steward did (or would do, in dry-run)")
+    s.add_argument("--days", type=float, default=7.0)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_actions)
 
     s = sub.add_parser("config", help="show effective configuration")
     s.add_argument("--init", action="store_true", help="write a default config.toml if missing")

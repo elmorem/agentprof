@@ -22,7 +22,7 @@ from agentprof import __version__, clock
 from agentprof.analysis import correlate as cx
 from agentprof.analysis import report as rpt
 from agentprof.config import Config
-from agentprof.redact import redact_detail, redact_text
+from agentprof.redact import hash_value, redact_detail, redact_text
 
 DROPPED_COLUMNS = {"job": ("argv_redacted",), "process_sample": ("cmdline_redacted",)}
 
@@ -69,11 +69,57 @@ def _scrub_db(src: Path, dest: Path) -> None:
             "UPDATE collector_log SET detail_json=? WHERE id=?",
             (json.dumps(detail, sort_keys=True), r["id"]),
         )
+    # Steward actions and settings/steward log lines can carry folder paths (Spotlight folders,
+    # the settings file) and command output: redact them like job details.
+    tables = {r[0] for r in d.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "action" in tables:
+        for r in d.execute(
+            "SELECT id, target, reason_json, settings_json, result_json FROM action"
+        ).fetchall():
+            d.execute(
+                "UPDATE action SET target=?, reason_json=?, settings_json=?, result_json=? "
+                "WHERE id=?",
+                (_deep_redact(r["target"] or ""),
+                 *(_redact_json(r[c]) for c in ("reason_json", "settings_json", "result_json")),
+                 r["id"]),
+            )  # fmt: skip
+    for r in d.execute(
+        "SELECT id, detail_json FROM collector_log "
+        "WHERE component IN ('steward', 'settings') AND detail_json IS NOT NULL"
+    ).fetchall():
+        d.execute(
+            "UPDATE collector_log SET detail_json=? WHERE id=?",
+            (_redact_json(r["detail_json"]), r["id"]),
+        )
     d.execute("DELETE FROM ingest_state")
     d.commit()
     d.execute("PRAGMA journal_mode=DELETE")
     d.execute("VACUUM")
     d.close()
+
+
+def _redact_json(text: str | None) -> str | None:
+    """Redact every string at any depth; a value that is a path (absolute or ~/...) becomes a
+    hash, so folder names (Spotlight folders, worktrees) never leave the machine."""
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return json.dumps({})
+    return json.dumps(_deep_redact(data), sort_keys=True)
+
+
+def _deep_redact(value):
+    if isinstance(value, dict):
+        return {str(k)[:64]: _deep_redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_deep_redact(v) for v in value]
+    if isinstance(value, str):
+        if value.startswith(("/", "~")):
+            return f"[path:{hash_value(value)}]"
+        return redact_text(value)
+    return value
 
 
 def _csv(rows: list[dict], columns: list[str]) -> str:
