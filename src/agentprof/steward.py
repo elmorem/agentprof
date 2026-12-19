@@ -25,10 +25,12 @@ read through ``cfg_fn`` on every step, so a changed setting applies at once.
 
 from __future__ import annotations
 
+import json
 import os
 import queue
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -177,6 +179,8 @@ class Steward:
             FseventsdRestart(),
             DockerContext(docker_config),
             SpotlightCheck(),
+            CompilerServers(),
+            DockerBox(),
         ]
         self._inflight: set[str] = set()
         # (name, mode, target) -> epochs of counted decisions
@@ -248,6 +252,8 @@ class Steward:
                 action.on_error(self)
                 continue
             for d in res.decisions:
+                if d.outcome == "done" and action.verify_after_s is not None:
+                    action.arm_verify(self, d)
                 if d.outcome in COUNTED:
                     self.history.setdefault((d.name, d.mode, d.target), []).append(self.now())
                 routine = d.outcome not in URGENT
@@ -265,7 +271,10 @@ class Steward:
         for action in self.actions:
             if action.name in self._inflight or self.now() < self._retry_after.get(action.name, 0):
                 continue
-            job = action.plan(self, cfg, ctx, off=off)
+            if action.verify is not None:
+                job = action.due_verify(self, cfg, ctx)  # nothing else until it is checked
+            else:
+                job = action.plan(self, cfg, ctx, off=off)
             if job is not None:
                 self._inflight.add(action.name)
                 self.executor.submit(action.name, job)
@@ -291,9 +300,30 @@ class Action:
 
     name = ""
     key = ""  # its table under [steward]
+    # Actions that check their own effect: seconds after a "done" decision, and how long a
+    # collector restart may come between them and the check still be made.
+    verify_after_s: float | None = None
+    VERIFY_RESTORE_S = 600.0
 
     def __init__(self) -> None:
         self.status: dict = {}
+        self.verify: dict | None = None  # a "done" waiting for its check
+
+    def due_verify(self, sw: Steward, cfg: StewardConfig, ctx: StepContext) -> Job | None:
+        """The check of a done action, once it is due. Read-only, so it runs even when the
+        action is off or the kill switch is set."""
+        v = self.verify
+        if v is None or self.verify_after_s is None or sw.now() - v["at"] < self.verify_after_s:
+            return None
+        self.verify = None
+        return self.verify_job(sw, cfg, ctx, v)
+
+    def verify_job(self, sw: Steward, cfg: StewardConfig, ctx: StepContext, v: dict) -> Job:
+        raise NotImplementedError
+
+    def arm_verify(self, sw: Steward, d: Decision, at: float | None = None) -> None:
+        self.verify = {"at": sw.now() if at is None else at, "run_id": d.run_id,
+                       "before": d.reason, "target": d.target}  # fmt: skip
 
     def settings(self, cfg: StewardConfig):
         return getattr(cfg, self.key)
@@ -308,7 +338,16 @@ class Action:
         pass
 
     def restore(self, sw: Steward, rows: list[dict]) -> None:
-        pass
+        """An action done shortly before a collector restart still gets its check."""
+        if self.verify_after_s is None:
+            return
+        checked = {r["run_id"] for r in rows if r["outcome"] in ("verified", "not-verified")}
+        for r in sorted(rows, key=lambda r: r["epoch"]):
+            if (r["name"] == self.name and r["outcome"] == "done" and r["run_id"] not in checked
+                    and sw.now() - r["epoch"] < self.VERIFY_RESTORE_S):  # fmt: skip
+                d = Decision(self.name, r["mode"], "done", r["reason"], target=r.get("target", ""),
+                             run_id=r["run_id"])  # fmt: skip
+                self.arm_verify(sw, d, at=r["epoch"])
 
 
 def _timed(argv_run: Callable[[], subprocess.CompletedProcess]) -> tuple[bool, dict, int]:
@@ -329,10 +368,7 @@ class FseventsdRestart(Action):
     name = "fseventsd-restart"
     key = "fseventsd"
     max_reading_age_s = 60.0
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.verify: dict | None = None  # a done restart waiting for its check
+    verify_after_s = VERIFY_AFTER_S
 
     def plan(self, sw, cfg, ctx, *, off):
         a = cfg.fseventsd
@@ -341,12 +377,6 @@ class FseventsdRestart(Action):
         gb = float(fs.get("gb") or 0) if fs.get("seen") else 0.0
         minutes = sw.pressure_minutes()
         self.status = {"gb": gb, "pressure_minutes": round(minutes, 1)}
-        v = self.verify
-        if v is not None:
-            if sw.now() - v["at"] >= VERIFY_AFTER_S:
-                self.verify = None
-                return self._verify_job(sw, cfg, ctx, v)  # even when off: it only reads
-            return None
         if off or a.mode == "off" or gb < a.over_gb or minutes < a.pressure_minutes:
             return None
         if not fresh:
@@ -391,31 +421,17 @@ class FseventsdRestart(Action):
 
         return job
 
-    def on_result(self, sw, res):
-        for d in res.decisions:
-            if d.outcome == "done":
-                self.verify = {"at": sw.now(), "run_id": d.run_id, "old_pid": d.reason.get("pid"),
-                               "before": d.reason}  # fmt: skip
-
-    def restore(self, sw, rows):
-        """A restart done shortly before a collector restart still gets its check."""
-        checked = {r["run_id"] for r in rows if r["outcome"] in ("verified", "not-verified")}
-        for r in sorted(rows, key=lambda r: r["epoch"]):
-            if (r["name"] == self.name and r["outcome"] == "done" and r["run_id"] not in checked
-                    and sw.now() - r["epoch"] < 600):  # fmt: skip
-                self.verify = {"at": r["epoch"], "run_id": r["run_id"],
-                               "old_pid": r["reason"].get("pid"), "before": r["reason"]}  # fmt: skip
-
-    def _verify_job(self, sw, cfg, ctx, v) -> Job:
+    def verify_job(self, sw, cfg, ctx, v) -> Job:
         settings = asdict(cfg.fseventsd)
         level, compressor = ctx.pressure_level, ctx.compressor_bytes
+        old_pid = v["before"].get("pid")
 
         def job() -> JobResult:
             pid = _pid_of(sw, "fseventsd")
-            fresh = pid is not None and pid != v.get("old_pid")
+            fresh = pid is not None and pid != old_pid
             result = {
                 "new_pid": pid,
-                "old_pid": v.get("old_pid"),
+                "old_pid": old_pid,
                 "pressure_level_after": level,
                 "compressor_gb_after": round((compressor or 0) / GIB, 1),
                 "compressor_gb_before": v["before"].get("compressor_gb"),
@@ -617,3 +633,327 @@ def _indexed(sw: Steward, path: str) -> bool | None:
     if r.returncode != 0 or not m:
         return None
     return int(m.group(1)) > 0
+
+
+# ---------------------------------------------------------------------------- compiler servers
+# Work that may be using a compiler server or MSBuild node right now. A build's own MSBuild
+# (MSBuild.dll without /nodemode:) counts; reusable nodes do not. `dotnet run` counts only
+# while it is young (its build phase): a long-running service started with it is not a build.
+BUILD_RE = re.compile(
+    r"\bdotnet(\.exe)? (build|test|publish|pack|msbuild|restore|clean|format|ef|vstest|watch)\b"
+    r"|/(csc|vbc)\.dll\b|MSBuild\.dll(?!.*/nodemode:)|BuildHost|OmniSharp|JetBrains\.Rider",
+    re.IGNORECASE,
+)
+RUN_RE = re.compile(r"\bdotnet(\.exe)? run\b")
+RUN_BUILD_S = 600.0
+_SDK_RE = re.compile(r"^(/.+)/sdk/([^/]+)/")
+
+
+def _sdk_of(cmdline: list[str]) -> tuple[str | None, str | None]:
+    """(dotnet root, SDK version) from a server's VBCSCompiler.dll / MSBuild.dll argument."""
+    for arg in cmdline:
+        if arg.endswith(("VBCSCompiler.dll", "MSBuild.dll")):
+            m = _SDK_RE.match(arg)
+            if m:
+                return m.group(1), m.group(2)
+    return None, None
+
+
+def scan_build_servers() -> dict:
+    """Own-user compiler servers and MSBuild nodes, and how many builds are running.
+    ``{"servers": [{pid, started, kind, gb, cpu_s, root, sdk}], "builds": n}``."""
+    import psutil
+
+    from agentprof.sampler.footprint import phys_footprint
+
+    uid, now = os.getuid(), time.time()
+    servers, builds = [], 0
+    for p in psutil.process_iter(["pid", "uids", "cmdline", "cpu_times", "create_time"]):
+        try:
+            info = p.info
+            if not info["uids"] or info["uids"].real != uid or not info["cmdline"]:
+                continue
+            cmd = " ".join(info["cmdline"])
+            if "VBCSCompiler" in cmd:
+                kind = "vbcscompiler"
+            elif "MSBuild.dll" in cmd and "/nodemode:" in cmd.lower():
+                kind = "msbuild"
+            else:
+                if BUILD_RE.search(cmd) or (
+                    RUN_RE.search(cmd) and now - (info["create_time"] or now) < RUN_BUILD_S
+                ):
+                    builds += 1
+                continue
+            root, sdk = _sdk_of(info["cmdline"])
+            cpu = info["cpu_times"]
+            servers.append({
+                "pid": info["pid"], "started": info["create_time"], "kind": kind,
+                "gb": round((phys_footprint(info["pid"]) or 0) / GIB, 2),
+                "cpu_s": round((cpu.user + cpu.system) if cpu else 0.0, 1),
+                "root": root, "sdk": sdk,
+            })  # fmt: skip
+        except (psutil.Error, OSError):
+            continue
+    return {"servers": servers, "builds": builds}
+
+
+class CompilerServers(Action):
+    """Shut down idle compiler servers and MSBuild nodes (see CompilerServersAction).
+
+    Idle: CPU time has not moved since the quiet stretch began, for ``idle_minutes``. Nothing
+    is shut down while any build, test, restore or IDE build host runs. `dotnet build-server
+    shutdown` reaches every server of that SDK, not only the idle ones; a server still
+    finishing a compile completes it first and a busy MSBuild node refuses, so the cost for
+    anything missed is a cold next build, not a failed one. It runs with the SDK's own
+    `dotnet` and a global.json pinning that SDK, so it reaches the right servers."""
+
+    name = "compiler-servers"
+    key = "compiler_servers"
+    verify_after_s = 30.0
+
+    def __init__(self, scan: Callable[[], dict] | None = None) -> None:
+        super().__init__()
+        self.scan = scan or scan_build_servers
+        self.next_check = 0.0
+        # (pid, started) -> (cpu seconds when the quiet stretch began, its start epoch)
+        self.quiet_since: dict[tuple[int, float], tuple[float, float]] = {}
+
+    def plan(self, sw, cfg, ctx, *, off):
+        a = cfg.compiler_servers
+        now = sw.now()
+        if a.mode == "off":
+            self.status = {}
+            return None
+        if now < self.next_check:
+            return None
+        self.next_check = now + a.check_every_s
+        pressure_ok = not a.only_under_pressure or (ctx.pressure_level or 0) >= 2
+        blocked = None if off else sw.blocked(self.name, a.mode, a.cooldown_min, a.max_per_day)
+        quiet = dict(self.quiet_since)
+        settings, mode, level = asdict(a), a.mode, ctx.pressure_level
+        may_act = not off and pressure_ok and blocked is None
+        why_not = "off" if off else (blocked or "memory pressure is normal")
+
+        def job() -> JobResult:
+            seen = self.scan()
+            t = sw.now()
+            fresh: dict = {}
+            idle = []
+            for srv in seen["servers"]:
+                key = (srv["pid"], srv["started"])
+                cpu0, since = quiet.get(key, (srv["cpu_s"], t))
+                if abs(srv["cpu_s"] - cpu0) > 0.5:
+                    cpu0, since = srv["cpu_s"], t  # it worked: a new quiet stretch starts now
+                fresh[key] = (cpu0, since)
+                srv["idle_min"] = round((t - since) / 60, 1)
+                if srv["gb"] >= a.min_gb and t - since >= a.idle_minutes * 60:
+                    idle.append(srv)
+            info = {"quiet": fresh, "servers": len(seen["servers"]), "builds": seen["builds"],
+                    "idle_gb": round(sum(s["gb"] for s in idle), 1)}  # fmt: skip
+            if not idle:
+                return JobResult(info=info)
+            if seen["builds"]:
+                return JobResult(info={**info, "waiting": f"{seen['builds']} build(s) running"})
+            if not may_act:
+                return JobResult(info={**info, "waiting": why_not})
+            groups = sorted({(s["root"], s["sdk"]) for s in idle if s["root"] and s["sdk"]})
+            reached = [s for s in seen["servers"] if (s["root"], s["sdk"]) in groups]
+            reason = {
+                "idle": [{k: s[k] for k in ("pid", "started", "kind", "gb", "idle_min")} for s in idle],
+                "reached": [{k: s[k] for k in ("pid", "kind", "gb")} for s in reached],
+                "sdks": [f"{root} {sdk}" for root, sdk in groups],
+                "gb": info["idle_gb"], "pressure_level": level,
+            }  # fmt: skip
+            if mode == "dry-run":
+                return JobResult([Decision(
+                    self.name, "dry-run", "would", reason, settings,
+                    note=("agentprof would stop idle compiler servers (dry run)",
+                          f"{len(idle)} idle server(s) hold {info['idle_gb']:g} GB. Set "
+                          "steward.compiler_servers.mode to on to let agentprof do it."),
+                )], info)  # fmt: skip
+            results, ok_all, t0 = [], bool(groups), time.monotonic()
+            for root, sdk in groups:
+                host = os.path.join(root, "dotnet")
+                if not os.path.isabs(host) or not os.path.exists(host):
+                    results.append({"sdk": sdk, "error": f"no dotnet at {host}"})
+                    ok_all = False
+                    continue
+                with tempfile.TemporaryDirectory(prefix="agentprof-sdk-") as tmp:
+                    Path(tmp, "global.json").write_text(
+                        json.dumps({"sdk": {"version": sdk, "rollForward": "disable"}})
+                    )
+                    ok, detail, _ = _timed(lambda h=host, d=tmp: sw.run(
+                        [h, "build-server", "shutdown", "--vbcscompiler", "--msbuild"],
+                        timeout=60, cwd=d))  # fmt: skip
+                results.append({"sdk": sdk, **detail})
+                ok_all = ok_all and ok
+            if not groups:
+                results = [{"error": "could not tell which SDK the servers belong to"}]
+            return JobResult([Decision(
+                self.name, "on", "done" if ok_all else "failed", reason, settings,
+                {"commands": results}, duration_ms=int((time.monotonic() - t0) * 1000),
+                note=None if ok_all else ("agentprof could not stop idle compiler servers",
+                                          "Run `dotnet build-server shutdown` yourself."),
+            )], info)  # fmt: skip
+
+        return job
+
+    def on_result(self, sw, res):
+        self.quiet_since = res.info.get("quiet", self.quiet_since)
+        self.status = {k: v for k, v in res.info.items()
+                       if k in ("servers", "builds", "idle_gb", "waiting")}  # fmt: skip
+
+    def verify_job(self, sw, cfg, ctx, v) -> Job:
+        settings = asdict(cfg.compiler_servers)
+        meant = {(s["pid"], s["started"]) for s in v["before"].get("idle", [])}
+
+        def job() -> JobResult:
+            alive = {(s["pid"], s["started"]) for s in self.scan()["servers"]}
+            left = sorted(pid for pid, started in meant & alive)
+            return JobResult([Decision(
+                self.name, "on", "not-verified" if left else "verified", v["before"], settings,
+                {"still_running": left}, run_id=v["run_id"],
+                note=("idle compiler servers did not stop",
+                      f"{len(left)} still running after `dotnet build-server shutdown`.")
+                if left else None,
+            )])  # fmt: skip
+
+        return job
+
+
+# ---------------------------------------------------------------------------- docker box link
+class DockerBox(Action):
+    """Probe a remote Docker context; after ``failures`` failed probes in a row (reset by any
+    sampling gap, so sleep does not count), restart its forwarder's LaunchAgent, once no test
+    run or docker command is using it; a minute later check it answers. A missing docker CLI
+    or unknown context is "cannot check", never a failure. Without ``launch_agent`` it only
+    reports. Counts the SSH master's open docker.sock channels when ``master_pattern`` is set."""
+
+    name = "docker-box"
+    key = "docker_box"
+    verify_after_s = 60.0
+    probe_timeout_s = 15.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.next_check = 0.0
+        self.failed = 0
+
+    @staticmethod
+    def context_of(cfg: StewardConfig) -> str:
+        return cfg.docker_box.context or cfg.docker_context.context
+
+    def plan(self, sw, cfg, ctx, *, off):
+        a = cfg.docker_box
+        now = sw.now()
+        if a.mode == "off":
+            self.status = {}
+            return None
+        if ctx.gap:
+            self.failed = 0  # failures before a sleep or a stall say nothing about now
+        if now < self.next_check:
+            return None
+        self.next_check = now + a.check_every_s
+        context = self.context_of(cfg)
+        blocked = None if off else sw.blocked(self.name, a.mode, a.cooldown_min, a.max_per_day,
+                                              context)  # fmt: skip
+        settings, failed_before = asdict(a), self.failed
+        may_act = not off and blocked is None and bool(a.launch_agent)
+        why_not = "off" if off else (blocked or "no launch_agent set (report only)")
+
+        def job() -> JobResult:
+            state, channels = (
+                _probe(sw, context, self.probe_timeout_s),
+                _channels(sw, a.master_pattern),
+            )
+            if state == "unknown":
+                return JobResult(info={"answers": None, "failed": failed_before, "channels": channels,
+                                       "waiting": f"cannot check {context} (docker CLI or context missing)"})  # fmt: skip
+            failed = 0 if state == "ok" else failed_before + 1
+            info = {"answers": state == "ok", "failed": failed, "channels": channels}
+            if failed < a.failures:
+                return JobResult(info=info)
+            if not may_act:
+                return JobResult(info={**info, "waiting": why_not})
+            busy = _busy_count(sw)
+            if busy:
+                return JobResult(info={**info, "waiting": busy})
+            reason = {"failed_probes": failed, "channels": channels}
+            if a.mode == "dry-run":
+                return JobResult([Decision(
+                    self.name, "dry-run", "would", reason, settings, target=context,
+                    note=(f"agentprof would restart the {context} forwarder (dry run)",
+                          f"{context} failed {failed} probes in a row. Set "
+                          "steward.docker_box.mode to on to let agentprof do it."),
+                )], {**info, "failed": 0})  # fmt: skip
+            label = f"gui/{os.getuid()}/{a.launch_agent}"
+            ok, detail, ms = _timed(lambda: sw.run(["/bin/launchctl", "kickstart", "-k", label],
+                                                   timeout=20))  # fmt: skip
+            return JobResult([Decision(
+                self.name, "on", "done" if ok else "failed", reason, settings, detail,
+                target=context, duration_ms=ms,
+                note=(f"agentprof restarted the {context} forwarder",
+                      f"{context} failed {failed} probes in a row.") if ok else
+                     (f"agentprof could not restart {a.launch_agent}",
+                      f"Run `launchctl kickstart -k {label}`."),
+            )], {**info, "failed": 0})  # fmt: skip
+
+        return job
+
+    def on_result(self, sw, res):
+        self.failed = res.info.get("failed", self.failed)
+        self.status = {k: v for k, v in res.info.items()
+                       if k in ("answers", "failed", "channels", "waiting")}  # fmt: skip
+
+    def verify_job(self, sw, cfg, ctx, v) -> Job:
+        settings, context = asdict(cfg.docker_box), v.get("target") or self.context_of(cfg)
+        launch_agent = cfg.docker_box.launch_agent
+
+        def job() -> JobResult:
+            ok = _probe(sw, context, self.probe_timeout_s) == "ok"
+            return JobResult([Decision(
+                self.name, "on", "verified" if ok else "not-verified", v["before"], settings,
+                {"answers": ok}, target=context, run_id=v["run_id"],
+                note=None if ok else (
+                    f"the {context} link is still down",
+                    f"agentprof restarted {launch_agent} a minute ago and {context} still does "
+                    "not answer. Check the box is awake and the forwarder log."),
+            )], {"answers": ok, "failed": 0 if ok else 1})  # fmt: skip
+
+        return job
+
+
+def _probe(sw: Steward, context: str, timeout: float) -> str:
+    """ "ok", "down", or "unknown" (no docker CLI, or no such context: nothing to judge)."""
+    docker = procenv.which("docker")
+    if docker is None:
+        return "unknown"
+    try:
+        r = sw.run([docker, "--context", context, "info", "--format", "{{.ServerVersion}}"],
+                   timeout=timeout)  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return "down"  # a frozen link hangs: that is the failure this watches for
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if r.returncode == 0:
+        return "ok"
+    err = (r.stderr or "").lower()
+    if "context" in err and ("not found" in err or "does not exist" in err):
+        return "unknown"
+    return "down"
+
+
+def _channels(sw: Steward, pattern: str) -> int | None:
+    """Open docker.sock channels held by the oldest process matching ``pattern`` (the
+    forwarder's long-lived SSH master); None when no pattern or no such process."""
+    if not pattern:
+        return None
+    try:
+        r = sw.run(["/usr/bin/pgrep", "-o", "-f", pattern], timeout=5)
+        pids = [p for p in r.stdout.split() if p.isdigit()]
+        if not pids:
+            return None
+        r = sw.run(["/usr/sbin/lsof", "-p", pids[0]], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return sum(1 for line in (r.stdout or "").splitlines() if "docker.sock" in line)
