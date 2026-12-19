@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
@@ -585,6 +586,9 @@ def test_export_redacts_paths_in_actions_and_steward_log(monkeypatch, tmp_path):
 
 
 # ------------------------------------------------------------------------------------ compiler servers
+ROOT = "/usr/local/share/dotnet"
+
+
 class Procs:
     """A fake process list for the compiler-server scan."""
 
@@ -596,9 +600,15 @@ class Procs:
         return {"servers": [dict(s) for s in self.servers], "builds": self.builds}
 
 
-def _server(pid=500, gb=9.0, cpu=100.0, kind="vbcscompiler"):
-    return {"pid": pid, "kind": kind, "gb": gb, "cpu_s": cpu, "started": 1.0,
-            "host": "/usr/local/share/dotnet/dotnet", "cwd": "/w/datum_api-7607"}  # fmt: skip
+def _server(pid=500, gb=9.0, cpu=100.0, kind="vbcscompiler", sdk="10.0.401"):
+    return {"pid": pid, "started": 1.0, "kind": kind, "gb": gb, "cpu_s": cpu,
+            "root": ROOT, "sdk": sdk}  # fmt: skip
+
+
+@pytest.fixture
+def fake_dotnet(monkeypatch):
+    real = os.path.exists
+    monkeypatch.setattr(steward.os.path, "exists", lambda p: p == f"{ROOT}/dotnet" or real(p))
 
 
 def _cs(procs, run=None, **over):
@@ -609,36 +619,70 @@ def _cs(procs, run=None, **over):
     return s, clock, cs
 
 
-def _minutes(s, clock, minutes, level=2):
+def _minutes(s, clock, minutes, level=2, gap=False):
     out = []
     for _ in range(int(minutes)):
         clock.t += 61
-        out += s.step(_ctx(level=level, gb=0))
+        out += s.step(_ctx(level=level, gb=0, gap=gap))
     return out
 
 
-def test_an_idle_big_server_is_shut_down_under_pressure_then_checked():
+def _shutdowns(run):
+    return [(c, kw) for c, kw in zip(run.calls, run.kwargs, strict=True) if "build-server" in c]
+
+
+def test_an_idle_big_server_is_shut_down_with_its_own_sdk_then_checked(fake_dotnet, monkeypatch):
+    pinned = []
+    real_run = Runner()
+
+    def run(argv, *, timeout, **kw):
+        if "build-server" in argv:
+            pinned.append(json.loads(Path(kw["cwd"], "global.json").read_text()))
+        return real_run(argv, timeout=timeout, **kw)
+
     procs = Procs(_server())
-    s, clock, _ = _cs(procs)
+    s, clock, _ = _cs(procs, run)
     assert _minutes(s, clock, 9) == []  # idle, but not yet 10 minutes
     (d,) = _minutes(s, clock, 3)
-    assert (d.name, d.outcome) == ("compiler-servers", "done")
-    cmd = next(c for c in s.run.calls if "build-server" in c)
-    assert cmd == ["/usr/local/share/dotnet/dotnet", "build-server", "shutdown",
-                   "--vbcscompiler", "--msbuild"]  # fmt: skip
-    assert s.run.kwargs[s.run.calls.index(cmd)] == {"cwd": "/w/datum_api-7607"}
-    assert d.reason["gb"] == 9.0 and d.reason["servers"][0]["pid"] == 500
+    assert (d.name, d.outcome, d.target) == ("compiler-servers", "done", "")
+    ((cmd, _),) = _shutdowns(real_run)
+    assert cmd == [f"{ROOT}/dotnet", "build-server", "shutdown", "--vbcscompiler", "--msbuild"]
+    assert pinned == [{"sdk": {"version": "10.0.401", "rollForward": "disable"}}]
+    assert d.reason["idle"][0]["pid"] == 500 and d.reason["sdks"] == [f"{ROOT} 10.0.401"]
     procs.servers.clear()  # it stopped
     (v,) = _minutes(s, clock, 2)
     assert (v.outcome, v.run_id) == ("verified", d.run_id)
 
 
-def test_a_server_still_running_after_shutdown_is_not_verified():
-    procs = Procs(_server())
+def test_cooldown_and_cap_hold_when_a_server_will_not_stop(fake_dotnet):
+    s, clock, _ = _cs(Procs(_server()))
+    decided = _minutes(s, clock, 40)
+    assert [d.outcome for d in decided] == ["done", "not-verified"]  # once per 30 min
+    assert len(_shutdowns(s.run)) == 1
+    later = _minutes(s, clock, 25)  # past the cooldown: one more try
+    assert [d.outcome for d in later] == ["done", "not-verified"]
+
+
+def test_the_shutdown_records_every_server_it_reaches(fake_dotnet):
+    procs = Procs(
+        _server(), _server(pid=501, gb=1.0, kind="msbuild"), _server(pid=502, sdk="9.0.100")
+    )
+    procs.servers[2]["cpu_s"] = 0
     s, clock, _ = _cs(procs)
-    _minutes(s, clock, 12)
-    (v,) = _minutes(s, clock, 2)
-    assert v.outcome == "not-verified" and v.result["still_running"] == [500]
+    (d,) = [x for x in _minutes(s, clock, 12) if x.outcome == "done"]
+    assert {r["pid"] for r in d.reason["reached"]} == {500, 501, 502}
+    assert d.reason["sdks"] == [f"{ROOT} 10.0.401", f"{ROOT} 9.0.100"]
+    assert len(_shutdowns(s.run)) == 2  # one per SDK
+
+
+def test_slow_cpu_creep_still_breaks_the_quiet_stretch():
+    procs = Procs(_server())
+    s, clock, cs = _cs(procs, **{"compiler_servers.mode": "dry-run"})
+    for _ in range(15):  # 0.3 s a minute: each step small, together real work
+        procs.servers[0]["cpu_s"] += 0.3
+        clock.t += 61
+        s.step(_ctx(gb=0))
+    assert cs.status.get("idle_gb", 0) == 0 or cs.status["idle_gb"] < 9
 
 
 def test_a_busy_or_small_server_is_left_alone():
@@ -648,24 +692,21 @@ def test_a_busy_or_small_server_is_left_alone():
         procs.servers[1]["cpu_s"] += 5
         clock.t += 61
         assert s.step(_ctx(gb=0)) == []
-    assert not any("build-server" in c for c in s.run.calls)
+    assert not _shutdowns(s.run)
 
 
 @pytest.mark.parametrize(
-    ("over", "level", "builds", "waiting"),
-    [
-        ({}, 2, 1, "1 build(s) running"),
-        ({}, 1, 0, "memory pressure is normal"),
-    ],
+    ("level", "builds", "waiting"),
+    [(2, 1, "1 build(s) running"), (1, 0, "memory pressure is normal")],
 )
-def test_nothing_is_shut_down_while_a_build_runs_or_without_pressure(over, level, builds, waiting):
-    s, clock, cs = _cs(Procs(_server(), builds=builds), **over)
+def test_nothing_is_shut_down_while_a_build_runs_or_without_pressure(level, builds, waiting):
+    s, clock, cs = _cs(Procs(_server(), builds=builds))
     assert _minutes(s, clock, 15, level=level) == []
     assert cs.status["waiting"] == waiting
-    assert not any("build-server" in c for c in s.run.calls)
+    assert not _shutdowns(s.run)
 
 
-def test_without_the_pressure_condition_it_acts_on_idle_servers_any_time():
+def test_without_the_pressure_condition_it_acts_on_idle_servers_any_time(fake_dotnet):
     s, clock, _ = _cs(Procs(_server()), **{"compiler_servers.only_under_pressure": False})
     assert [d.outcome for d in _minutes(s, clock, 12, level=1)] == ["done"]
 
@@ -674,7 +715,15 @@ def test_compiler_servers_dry_run_never_runs_the_command():
     s, clock, _ = _cs(Procs(_server()), **{"compiler_servers.mode": "dry-run"})
     (d,) = _minutes(s, clock, 12)
     assert d.outcome == "would" and "would stop idle compiler servers" in d.note[0]
-    assert not any("build-server" in c for c in s.run.calls)
+    assert not _shutdowns(s.run)
+
+
+def test_unknown_sdk_or_missing_dotnet_fails_without_running_anything():
+    srv = _server()
+    srv["root"] = srv["sdk"] = None
+    s, clock, _ = _cs(Procs(srv))
+    (d,) = _minutes(s, clock, 12)
+    assert d.outcome == "failed" and not _shutdowns(s.run)
 
 
 def test_the_off_switch_stops_compiler_server_shutdowns():
@@ -684,13 +733,50 @@ def test_the_off_switch_stops_compiler_server_shutdowns():
     assert cs.status["waiting"] == "off"
 
 
-def test_build_pattern_matches_real_builds_but_not_servers():
-    for cmd in ("dotnet build X.sln", "/usr/local/share/dotnet/dotnet test", "dotnet watch run",
-                "/usr/local/share/dotnet/dotnet /sdk/10.0.401/Roslyn/bincore/csc.dll /noconfig"):  # fmt: skip
-        assert steward.BUILD_RE.search(cmd), cmd
-    for cmd in ("dotnet /sdk/10.0.401/Roslyn/bincore/VBCSCompiler.dll -pipename:x",
-                "dotnet /sdk/MSBuild.dll /nologo /nodemode:1 /nodeReuse:true"):  # fmt: skip
-        assert not steward.BUILD_RE.search(cmd), cmd
+def test_a_pending_check_survives_a_collector_restart():
+    s, clock, _ = _cs(Procs(_server()))
+    s.load_history([{"name": "compiler-servers", "mode": "on", "target": "", "outcome": "done",
+                     "run_id": "r9", "epoch": clock.t - 10,
+                     "reason": {"idle": [{"pid": 500, "started": 1.0}]}}])  # fmt: skip
+    clock.t += 30
+    (v,) = _two_steps(s, gb=0)
+    assert (v.outcome, v.run_id, v.result["still_running"]) == ("not-verified", "r9", [500])
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dotnet build X.sln",
+        "/usr/local/share/dotnet/dotnet test",
+        "dotnet watch",
+        "dotnet restore",
+        "dotnet ef database update",
+        "dotnet exec /sdk/10.0.401/MSBuild.dll proj",
+        "/x/dotnet /sdk/10.0.401/Roslyn/bincore/csc.dll /noconfig",
+        "dotnet /ext/Microsoft.CodeAnalysis.Workspaces.MSBuild.BuildHost.dll",
+    ],
+)
+def test_build_pattern_matches_builds(cmd):
+    assert steward.BUILD_RE.search(cmd)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dotnet /sdk/10.0.401/Roslyn/bincore/VBCSCompiler.dll -pipename:x",
+        "dotnet /sdk/MSBuild.dll /nologo /nodemode:1 /nodeReuse:true",
+        "dotnet run --project Api",
+    ],  # a long-running service (young runs count; see scan)
+)
+def test_build_pattern_ignores_servers_and_services(cmd):
+    assert not steward.BUILD_RE.search(cmd)
+
+
+def test_sdk_is_read_from_the_server_dll_path():
+    assert steward._sdk_of(["/usr/local/share/dotnet/dotnet",
+                            "/usr/local/share/dotnet/sdk/10.0.401/Roslyn/bincore/VBCSCompiler.dll"]) == (
+        "/usr/local/share/dotnet", "10.0.401")  # fmt: skip
+    assert steward._sdk_of(["dotnet", "relative/MSBuild.dll"]) == (None, None)
 
 
 def test_scan_build_servers_runs_on_this_machine():
@@ -700,7 +786,8 @@ def test_scan_build_servers_runs_on_this_machine():
 
 # ------------------------------------------------------------------------------------ docker box
 def _box(run, **over):
-    cfg = _cfg(**{"fseventsd.mode": "off", "docker_box.mode": "on", **over})
+    cfg = _cfg(**{"fseventsd.mode": "off", "docker_box.mode": "on",
+                  "docker_box.launch_agent": "local.dockerbox-portfwd", **over})  # fmt: skip
     s, clock = _steward(cfg, run)
     return s, clock, next(a for a in s.actions if a.name == "docker-box")
 
@@ -710,39 +797,93 @@ def docker_box_cli(monkeypatch):
     monkeypatch.setattr(steward.procenv, "which", lambda tool: "/usr/local/bin/docker")
 
 
+def _kicks(run):
+    return [c for c in run.calls if c[0] == "/bin/launchctl"]
+
+
+def test_box_defaults_are_off_and_use_the_docker_context_name():
+    st = StewardConfig()
+    assert st.docker_box.mode == "off" and st.docker_box.launch_agent == ""
+    assert steward.DockerBox.context_of(st) == "dockerbox"
+
+
 def test_box_restart_after_three_failed_probes_then_verified(docker_box_cli):
-    run = Runner(info=(1, "", "Cannot connect"))
+    run = Runner(info=(1, "", "Cannot connect to the Docker daemon"))
     s, clock, _ = _box(run)
-    assert _minutes(s, clock, 3) == []  # 3 probes, the 3rd recorded at the next step
+    assert _minutes(s, clock, 3) == []
     (d,) = _minutes(s, clock, 1)
     assert (d.name, d.outcome, d.target) == ("docker-box", "done", "dockerbox")
-    assert ["/bin/launchctl", "kickstart", "-k",
-            f"gui/{os.getuid()}/local.dockerbox-portfwd"] in run.calls  # fmt: skip
-    assert d.reason["failed_probes"] == 3
+    assert _kicks(run) == [["/bin/launchctl", "kickstart", "-k",
+                            f"gui/{os.getuid()}/local.dockerbox-portfwd"]]  # fmt: skip
     run.answers["info"] = (0, "28.0\n", "")  # the forwarder came back
     (v,) = _minutes(s, clock, 2)
     assert (v.outcome, v.run_id) == ("verified", d.run_id)
 
 
+def test_box_waits_for_running_tests_before_a_restart(docker_box_cli):
+    run = Runner(info=(1, "", "Cannot connect"), **{"pgrep -f": (0, "4242\n", "")})
+    s, clock, box = _box(run)
+    assert _minutes(s, clock, 6) == []
+    assert box.status["waiting"] == "1 test run(s) active" and not _kicks(run)
+
+
+def test_box_missing_cli_or_context_is_not_a_failure(monkeypatch):
+    monkeypatch.setattr(steward.procenv, "which", lambda tool: None)
+    s, clock, box = _box(Runner())
+    assert _minutes(s, clock, 6) == [] and box.failed == 0
+    assert "cannot check" in box.status["waiting"]
+    monkeypatch.setattr(steward.procenv, "which", lambda tool: "/usr/local/bin/docker")
+    run = Runner(info=(1, "", 'context "dockerbox" does not exist'))
+    s, clock, box = _box(run)
+    assert _minutes(s, clock, 6) == [] and box.failed == 0 and not _kicks(run)
+
+
+def test_box_failures_before_a_sleep_do_not_count_after_it(docker_box_cli):
+    run = Runner(info=(1, "", "Cannot connect"))
+    s, clock, box = _box(run, **{"docker_box.failures": 4})
+    _minutes(s, clock, 3)  # 3 failed probes; the 3rd is recorded at the next step
+    clock.t += 3600
+    s.step(_ctx(level=1, gb=0, gap=True))  # records the 3rd, then the gap resets the count
+    assert box.failed == 0
+    assert _minutes(s, clock, 2) == [] and not _kicks(run)
+
+
+def test_box_timeouts_count_as_down(docker_box_cli):
+    def run(argv, *, timeout, **kw):
+        if "info" in argv:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    s, clock, box = _box(run)
+    _minutes(s, clock, 3)
+    assert box.failed == 2
+
+
 def test_box_answering_resets_the_count_and_reports_channels(docker_box_cli):
     run = Runner(**{"pgrep -f": (0, "4242\n", ""),
                     "lsof": (0, "ssh 4242 x /Users/m/.dockerbox/docker.sock\n" * 7, "")})  # fmt: skip
-    s, clock, box = _box(run)
+    s, clock, box = _box(run, **{"docker_box.master_pattern": "ControlMaster=yes.*dockerbox"})
     _minutes(s, clock, 3)
     assert box.status == {"answers": True, "failed": 0, "channels": 7}
-    assert not any("launchctl" in c[0] for c in run.calls)
+    assert not _kicks(run)
+
+
+def test_box_without_a_launch_agent_only_reports(docker_box_cli):
+    run = Runner(info=(1, "", "Cannot connect"))
+    s, clock, box = _box(run, **{"docker_box.launch_agent": ""})
+    assert _minutes(s, clock, 6) == [] and not _kicks(run)
+    assert "report only" in box.status["waiting"]
 
 
 def test_box_dry_run_and_cooldown(docker_box_cli):
-    run = Runner(info=(1, "", ""))
+    run = Runner(info=(1, "", "Cannot connect"))
     s, clock, _ = _box(run, **{"docker_box.mode": "dry-run"})
-    decided = _minutes(s, clock, 10)
-    assert [d.outcome for d in decided] == ["would"]  # 15-minute cooldown after the first
-    assert not any("launchctl" in c[0] for c in run.calls)
+    assert [d.outcome for d in _minutes(s, clock, 10)] == ["would"]  # 15-minute cooldown
+    assert not _kicks(run)
 
 
 def test_box_not_verified_when_still_down(docker_box_cli):
-    run = Runner(info=(1, "", ""))
+    run = Runner(info=(1, "", "Cannot connect"))
     s, clock, _ = _box(run)
     _minutes(s, clock, 4)
     (v,) = _minutes(s, clock, 2)
@@ -752,11 +893,7 @@ def test_box_not_verified_when_still_down(docker_box_cli):
 @pytest.mark.parametrize(
     ("toml", "attr", "expected"),
     [
-        (
-            '[steward.docker_box]\nlaunch_agent = "x; rm"\n',
-            "launch_agent",
-            "local.dockerbox-portfwd",
-        ),
+        ('[steward.docker_box]\nlaunch_agent = "x; rm"\n', "launch_agent", ""),
         ("[steward.docker_box]\nfailures = 0\n", "failures", 3),
         ('[steward.compiler_servers]\nmode = "yes"\n', None, "off"),
     ],
@@ -774,5 +911,6 @@ def test_watch_flags_a_down_box_and_too_many_channels(store):
     status = {"steward": {"docker_box": {"mode": "dry-run", "answers": False, "failed": 4,
                                          "channels": 180}}}  # fmt: skip
     _, found = watchreport.assess(config.load(), store, status, time.time() - 1800)
-    keys = {f.key for f in found}
-    assert {"docker.box_down", "docker.channels"} <= keys
+    msgs = {f.key: f.message for f in found}
+    assert msgs["docker.box_down"] == "dockerbox failed 4 probes in a row"
+    assert msgs["docker.channels"] == "the dockerbox link holds 180 open channels"

@@ -267,10 +267,10 @@ class DockerBoxAction:
     kickstart -k`). Also reports the SSH master's open docker.sock channels (the link froze
     at ~250 on 2026-12-14); a finding at ``warn_channels``."""
 
-    mode: str = "dry-run"  # off | dry-run | on
-    context: str = "dockerbox"
-    launch_agent: str = "local.dockerbox-portfwd"
-    master_pattern: str = "ControlMaster=yes.*dockerbox"  # pgrep -f pattern; "" = no channel count
+    mode: str = "off"  # off | dry-run | on (off by default: it needs a remote context)
+    context: str = ""  # "" = steward.docker_context.context
+    launch_agent: str = ""  # the forwarder's LaunchAgent label; "" = report only
+    master_pattern: str = ""  # pgrep -f pattern for its SSH master; "" = no channel count
     check_every_s: float = 60.0
     failures: int = 3
     warn_channels: int = 150
@@ -646,7 +646,7 @@ def _validate_steward(st: StewardConfig) -> None:
     db, ddb = st.docker_box, DockerBoxAction()
     for name in ("context", "launch_agent"):
         v = getattr(db, name)
-        if not isinstance(v, str) or not v or not all(c.isalnum() or c in "-_." for c in v):
+        if not isinstance(v, str) or not all(c.isalnum() or c in "-_." for c in v):
             setattr(db, name, getattr(ddb, name))
     if not isinstance(db.master_pattern, str):
         db.master_pattern = ddb.master_pattern
@@ -785,10 +785,10 @@ max_per_day = 12
 
 [steward.docker_box]
 # Keep the remote Docker box link up: restart the forwarder after repeated failed probes.
-mode = "dry-run"             # off | dry-run | on
-context = "dockerbox"        # the docker context to probe
-launch_agent = "local.dockerbox-portfwd"  # LaunchAgent to restart (launchctl kickstart -k)
-master_pattern = "ControlMaster=yes.*dockerbox"  # its SSH master, to count channels ("" = skip)
+mode = "off"                 # off | dry-run | on (needs a remote docker context)
+context = ""                 # "" = the context [steward.docker_context] keeps, e.g. "dockerbox"
+launch_agent = ""            # the forwarder's LaunchAgent to restart, e.g. "local.dockerbox-portfwd"
+master_pattern = ""          # pgrep -f pattern for its SSH master, to count channels ("" = skip)
 check_every_s = 60
 failures = 3                 # failed probes in a row before a restart
 warn_channels = 150          # a finding when the master holds this many docker.sock channels
