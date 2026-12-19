@@ -279,7 +279,9 @@ class HealthConfig:
     swap_gb: float = 16.0  # swap in use at or above this
     compressed_gb: float = 24.0  # memory held by the compressor at or above this
     pressure_minutes: float = 15.0  # memory pressure at warning or worse this long
-    runaway_gb: float = 8.0  # a runaway group at or above this size
+    # Above ordinary peaks: C# compiles reach 8-8.7 GB and a full Datum.Tests run ~11 GB
+    # (2026-12-18); real runaways were 36 GB (fseventsd) and 114 GB (a looping test).
+    runaway_gb: float = 12.0  # a runaway group at or above this size
     refusals_per_30min: int = 10  # one session refused this often per 30 minutes
     memcap_log: str = "~/Library/Logs/memcap.log"
 
@@ -740,7 +742,7 @@ load_per_cpu = 2.0           # 5-minute load at or above this many per CPU
 swap_gb = 16.0               # swap in use at or above this many GB
 compressed_gb = 24.0         # memory held by the compressor at or above this many GB
 pressure_minutes = 15        # memory pressure at warning or worse this long (also while ongoing)
-runaway_gb = 8.0             # a runaway process group at or above this size
+runaway_gb = 12.0            # a runaway group at or above this size (compiles reach ~8.7 GB)
 refusals_per_30min = 10      # one session refused by the guards this often per 30 minutes
 memcap_log = "~/Library/Logs/memcap.log"  # memcap's log (`agentprof watch` reads its stops)
 
