@@ -245,6 +245,40 @@ class DockerContextAction:
 
 
 @dataclass
+class CompilerServersAction:
+    """Shut down idle C# compiler servers (VBCSCompiler) and MSBuild worker nodes: at least
+    ``min_gb`` each, no CPU used for ``idle_minutes``, no build or test running anywhere, and
+    (with ``only_under_pressure``) memory pressure at warning or worse. They start again on
+    the next build. Uses `dotnet build-server shutdown --vbcscompiler --msbuild`."""
+
+    mode: str = "dry-run"  # off | dry-run | on
+    min_gb: float = 4.0
+    idle_minutes: float = 10.0
+    only_under_pressure: bool = True
+    check_every_s: float = 60.0
+    cooldown_min: float = 30.0
+    max_per_day: int = 12
+
+
+@dataclass
+class DockerBoxAction:
+    """Keep the remote Docker box link up: probe ``context`` every ``check_every_s``; after
+    ``failures`` failed probes in a row, restart the forwarder's LaunchAgent (`launchctl
+    kickstart -k`). Also reports the SSH master's open docker.sock channels (the link froze
+    at ~250 on 2026-12-14); a finding at ``warn_channels``."""
+
+    mode: str = "dry-run"  # off | dry-run | on
+    context: str = "dockerbox"
+    launch_agent: str = "local.dockerbox-portfwd"
+    master_pattern: str = "ControlMaster=yes.*dockerbox"  # pgrep -f pattern; "" = no channel count
+    check_every_s: float = 60.0
+    failures: int = 3
+    warn_channels: int = 150
+    cooldown_min: float = 15.0
+    max_per_day: int = 10
+
+
+@dataclass
 class SpotlightCheck:
     """Check that Spotlight leaves these folders alone. Report only: excluding a folder needs
     System Settings > Spotlight > Search Privacy (macOS ignores .metadata_never_index). The
@@ -265,6 +299,8 @@ class StewardConfig:
     fseventsd: FseventsdAction = field(default_factory=FseventsdAction)
     docker_context: DockerContextAction = field(default_factory=DockerContextAction)
     spotlight: SpotlightCheck = field(default_factory=SpotlightCheck)
+    compiler_servers: CompilerServersAction = field(default_factory=CompilerServersAction)
+    docker_box: DockerBoxAction = field(default_factory=DockerBoxAction)
 
 
 @dataclass
@@ -585,6 +621,8 @@ def _validate_steward(st: StewardConfig) -> None:
         (st.fseventsd, FseventsdAction()),
         (st.docker_context, DockerContextAction()),
         (st.spotlight, SpotlightCheck()),
+        (st.compiler_servers, CompilerServersAction()),
+        (st.docker_box, DockerBoxAction()),
     ):
         allowed = ("off", "on") if isinstance(action, SpotlightCheck) else MODES
         if action.mode not in allowed:
@@ -603,6 +641,15 @@ def _validate_steward(st: StewardConfig) -> None:
         or not all(c.isalnum() or c in "-_." for c in dc.context)
     ):
         dc.context = DockerContextAction().context
+    if not isinstance(st.compiler_servers.only_under_pressure, bool):
+        st.compiler_servers.only_under_pressure = True
+    db, ddb = st.docker_box, DockerBoxAction()
+    for name in ("context", "launch_agent"):
+        v = getattr(db, name)
+        if not isinstance(v, str) or not v or not all(c.isalnum() or c in "-_." for c in v):
+            setattr(db, name, getattr(ddb, name))
+    if not isinstance(db.master_pattern, str):
+        db.master_pattern = ddb.master_pattern
     if not isinstance(st.spotlight.exclude, list):
         st.spotlight.exclude = SpotlightCheck().exclude
     st.spotlight.exclude = [p for p in st.spotlight.exclude if isinstance(p, str) and p]
@@ -724,6 +771,28 @@ mode = "dry-run"             # off | dry-run | on
 context = "dockerbox"        # the context that should be in use
 check_every_s = 60           # how often to look
 cooldown_min = 15            # at most one switch per 15 minutes
+max_per_day = 10
+
+[steward.compiler_servers]
+# Shut down idle C# compiler servers and MSBuild nodes (they start again on the next build).
+mode = "dry-run"             # off | dry-run | on
+min_gb = 4.0                 # only servers holding at least this many GB ...
+idle_minutes = 10            # ... that used no CPU this long ...
+only_under_pressure = true   # ... while memory pressure is at warning or worse ...
+check_every_s = 60           # ... and no build or test is running anywhere
+cooldown_min = 30
+max_per_day = 12
+
+[steward.docker_box]
+# Keep the remote Docker box link up: restart the forwarder after repeated failed probes.
+mode = "dry-run"             # off | dry-run | on
+context = "dockerbox"        # the docker context to probe
+launch_agent = "local.dockerbox-portfwd"  # LaunchAgent to restart (launchctl kickstart -k)
+master_pattern = "ControlMaster=yes.*dockerbox"  # its SSH master, to count channels ("" = skip)
+check_every_s = 60
+failures = 3                 # failed probes in a row before a restart
+warn_channels = 150          # a finding when the master holds this many docker.sock channels
+cooldown_min = 15
 max_per_day = 10
 
 [steward.spotlight]

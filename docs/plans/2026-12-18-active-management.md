@@ -1,6 +1,9 @@
 # agentprof: from watching to managing
 
-Status: approved in principle 2026-12-18 (decisions in §6); two choices still open.
+Status: Phase 1 done 2026-12-18 (PRs #9-#13: settings, steward, `agentprof watch`). Phase 2
+started 2026-12-18 (Mark: "yes"): A3 idle compiler servers and A5 Docker box link as steward
+actions, dry-run by default. A4: Spotlight already indexes nothing under `~/_code` (checked
+12-18; macOS 26.7 ignores `.metadata_never_index`), so the Spotlight check only reports.
 
 ## 1. Why
 

@@ -208,6 +208,19 @@ def _steward_lines(st: dict | None) -> list[str]:
         if dc.get("waiting"):
             line += f" · waiting: {dc['waiting']}"
         out.append(line)
+    cs = st.get("compiler_servers") or {}
+    if cs.get("mode") not in (None, "off") and cs.get("servers"):
+        line = f"  steward: compiler servers {cs.get('mode')} · {cs['servers']} running"
+        if cs.get("idle_gb"):
+            line += f", {cs['idle_gb']} GB idle"
+        if cs.get("waiting"):
+            line += f" · waiting: {cs['waiting']}"
+        out.append(line)
+    box = st.get("docker_box") or {}
+    if box.get("mode") not in (None, "off") and "answers" in box:
+        state = "answers" if box["answers"] else f"NOT answering ({box.get('failed')} in a row)"
+        chans = f" · {box['channels']} channels" if box.get("channels") is not None else ""
+        out.append(f"  steward: docker box {box.get('mode')} · {state}{chans}")
     sp = st.get("spotlight") or {}
     for path, indexed in (sp.get("paths") or {}).items():
         if indexed:

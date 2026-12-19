@@ -174,6 +174,16 @@ def assess(cfg: Config, store, status: dict, since_epoch: float) -> tuple[dict, 
                                      f"docker CLI is on {dc['current']}, not {dc['want']}"))  # fmt: skip
             if "not answering" in str(dc.get("waiting") or ""):
                 found.append(Finding("docker.down", f"docker context {dc['want']} does not answer"))
+        box, bcfg = st.get("docker_box") or {}, cfg.steward.docker_box
+        if box.get("mode") not in (None, "off"):
+            out["docker_box"] = {k: box.get(k) for k in ("answers", "failed", "channels")}
+            if (box.get("failed") or 0) >= bcfg.failures:
+                found.append(Finding("docker.box_down",
+                                     f"{bcfg.context} failed {box['failed']} probes in a row"))  # fmt: skip
+            if (box.get("channels") or 0) >= bcfg.warn_channels:
+                found.append(Finding("docker.channels",
+                                     f"the {bcfg.context} SSH link holds {box['channels']} channels "
+                                     "(it froze near 250 on 12-14)"))  # fmt: skip
     if "action" in tables:
         out["actions"] = [
             {"ts_utc": a["ts_utc"], "name": a["name"], "outcome": a["outcome"], "mode": a["mode"]}
