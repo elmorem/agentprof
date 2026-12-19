@@ -31,7 +31,7 @@ from agentprof import config, paths
 BACKUP_PREFIX = "config.toml.settings-bak-"
 BACKUPS_KEPT = 20
 # Sections the running collector applies without a restart; the rest take effect at its next start.
-LIVE_SECTIONS = frozenset({"guards", "limiter", "steward"})
+LIVE_SECTIONS = frozenset({"guards", "limiter", "steward", "health"})
 _BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 
 

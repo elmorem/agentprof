@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from agentprof import cleanup_ipc, clock, paths, settings, steward
+from agentprof import cleanup_ipc, clock, paths, settings, steward, watchreport
 from agentprof import config as config_mod
 from agentprof.analysis import incidents
 from agentprof.config import Config
@@ -45,6 +45,8 @@ from agentprof.store import Store, open_or_recover
 CRASH_WINDOW_S = 600
 CRASH_LIMIT = 5
 INCIDENT_EVERY_CYCLES = 60  # store closed pressure incidents about every 5 minutes
+HEALTH_EVERY_CYCLES = 12  # health findings (watchreport.assess) about once a minute
+HEALTH_REBANNER_S = 3600.0  # a finding that cleared and came back: a new banner after an hour
 
 
 class Note(NamedTuple):
@@ -153,6 +155,9 @@ class Collector:
         # Reads self.cfg.steward on every step: [steward] is a live section.
         self.steward = steward.Steward(lambda: self.cfg.steward)
         self._cycle_gap = False  # this cycle followed a sampling gap (for the steward)
+        self.health_findings: list[dict] = []  # open findings, for the status file
+        self._health_banner_at: dict[str, float] = {}  # finding key -> when its banner went out
+        self.health_notify_fn = notify_macos
         self.steward_notify_fn = notify_macos
 
     # ------------------------------------------------------------------ lifecycle
@@ -879,6 +884,7 @@ class Collector:
             "pileups": self.pileup.snapshot(),
             "settings": self.settings_status,
             "steward": self.steward.snapshot(),
+            "attention": self.health_findings,
             "disk": (
                 {
                     **self.disk.snapshot(),
@@ -889,12 +895,48 @@ class Collector:
                 else None
             ),
         }
+        if self.cycles % HEALTH_EVERY_CYCLES == 0:
+            self._assess_health(status)
+            status["attention"] = self.health_findings
         tmp = paths.status_file().with_suffix(".tmp")
         try:
             tmp.write_text(json.dumps(status))
             tmp.replace(paths.status_file())
         except OSError:
             pass
+
+    def _assess_health(self, status: dict) -> None:
+        """Cheap health findings (watchreport.assess) over the last 30 minutes. A new finding
+        is logged and announced once; one that cleared is logged. Never raises."""
+        assert self.store is not None
+        try:
+            _, found = watchreport.assess(self.cfg, self.store, status, time.time() - 1800)
+        except Exception as exc:
+            self.selfmon.fail("health")
+            try:
+                self.store.log("error", "health", "health check failed", {"error": repr(exc)[:200]})
+            except Exception:
+                pass
+            return
+        before = {f["key"] for f in self.health_findings}
+        now = time.time()
+        for f in found:
+            if f.key in before:
+                continue
+            self.store.log("warn", "health", "finding", {"key": f.key, "message": f.message})
+            if not self.cfg.health.banners:
+                continue
+            if now - self._health_banner_at.get(f.key, -1e18) < HEALTH_REBANNER_S:
+                continue  # came back soon after clearing: logged, no second banner
+            self._health_banner_at[f.key] = now
+            try:
+                self.health_notify_fn("agentprof: needs attention", f.message)
+            except Exception:
+                self.selfmon.fail("notify")
+        keys = {f.key for f in found}
+        for key in sorted(before - keys):
+            self.store.log("info", "health", "cleared", {"key": key})
+        self.health_findings = [{"key": f.key, "message": f.message} for f in found]
 
 
 def _file_sig(path: Path) -> tuple[int, int] | None:

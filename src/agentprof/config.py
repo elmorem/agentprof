@@ -268,6 +268,23 @@ class StewardConfig:
 
 
 @dataclass
+class HealthConfig:
+    """Lines for `agentprof watch` and the collector's health banners (watchreport.py). A
+    finding raises one banner when it appears (``banners``) and is listed in `status` until it
+    clears. Invalid values fall back to the defaults."""
+
+    banners: bool = True
+    stale_sample_s: float = 120.0  # newest host sample older than this: the collector is stuck
+    load_per_cpu: float = 2.0  # 5-minute load at or above this many per CPU
+    swap_gb: float = 16.0  # swap in use at or above this
+    compressed_gb: float = 24.0  # memory held by the compressor at or above this
+    pressure_minutes: float = 15.0  # memory pressure at warning or worse this long
+    runaway_gb: float = 8.0  # a runaway group at or above this size
+    refusals_per_30min: int = 10  # one session refused this often per 30 minutes
+    memcap_log: str = "~/Library/Logs/memcap.log"
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -304,6 +321,7 @@ class Config:
     pileup: PileupConfig = field(default_factory=PileupConfig)
     disk: DiskConfig = field(default_factory=DiskConfig)
     steward: StewardConfig = field(default_factory=StewardConfig)
+    health: HealthConfig = field(default_factory=HealthConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -377,6 +395,7 @@ SECTIONS = (
     "pileup",
     "disk",
     "steward",
+    "health",
     "offload",
     "discovery",
 )
@@ -437,6 +456,7 @@ def from_data(data: dict | None, source: str | None, *, apply_env: bool = True) 
     _validate_disk(cfg.disk)
     _validate_limits(cfg.limiter, cfg.guards)
     _validate_steward(cfg.steward)
+    _validate_health(cfg.health)
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
@@ -538,6 +558,21 @@ def _validate_limits(lim: LimiterConfig, g: GuardsConfig) -> None:
             setattr(obj, name, int(v))
     if g.memcap_pressure_cap_gb > g.memcap_cap_gb:
         g.memcap_cap_gb, g.memcap_pressure_cap_gb = dg.memcap_cap_gb, dg.memcap_pressure_cap_gb
+
+
+def _validate_health(h: HealthConfig) -> None:
+    d = HealthConfig()
+    if not isinstance(h.banners, bool):
+        h.banners = d.banners
+    for f in fields(h):
+        v, dv = getattr(h, f.name), getattr(d, f.name)
+        if isinstance(dv, (int, float)) and not isinstance(dv, bool):
+            if not _is_num(v) or not math.isfinite(v) or not 0 < v < GUARD_LIMIT_MAX:
+                setattr(h, f.name, dv)
+            elif isinstance(dv, int):
+                setattr(h, f.name, int(v) if float(v).is_integer() else dv)
+    if not isinstance(h.memcap_log, str) or not h.memcap_log:
+        h.memcap_log = d.memcap_log
 
 
 def _validate_steward(st: StewardConfig) -> None:
@@ -695,6 +730,19 @@ max_per_day = 10
 mode = "on"                  # off | on
 exclude = []                 # folders that should not be indexed, e.g. ["~/code/bigrepo"]
 check_every_h = 6            # how often to check
+
+[health]
+# What `agentprof watch` and the collector's health banners flag. A finding raises one banner
+# when it appears and stays in `agentprof status` until it clears.
+banners = true               # macOS notification when a finding appears
+stale_sample_s = 120         # newest sample older than this: the collector is stuck
+load_per_cpu = 2.0           # 5-minute load at or above this many per CPU
+swap_gb = 16.0               # swap in use at or above this many GB
+compressed_gb = 24.0         # memory held by the compressor at or above this many GB
+pressure_minutes = 15        # memory pressure at warning or worse this long (also while ongoing)
+runaway_gb = 8.0             # a runaway process group at or above this size
+refusals_per_30min = 10      # one session refused by the guards this often per 30 minutes
+memcap_log = "~/Library/Logs/memcap.log"  # memcap's log (`agentprof watch` reads its stops)
 
 [outcome]
 infra_exit_codes = [126, 127]
