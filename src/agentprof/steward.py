@@ -649,10 +649,30 @@ RUN_BUILD_S = 600.0
 _SDK_RE = re.compile(r"^(/.+)/sdk/([^/]+)/")
 
 
+def server_kind(cmdline: list[str]) -> str | None:
+    """ "vbcscompiler", "msbuild" (a reusable node) or None, from the program and its first
+    argument only: a shell or editor whose command line merely mentions the name is not one.
+    The compiler server runs as `dotnet .../VBCSCompiler.dll` or as its apphost
+    `.../VBCSCompiler`."""
+    if not cmdline:
+        return None
+    exe = os.path.basename(cmdline[0])
+    first = cmdline[1] if len(cmdline) > 1 else ""
+    if exe == "VBCSCompiler" or (exe == "dotnet" and first.endswith("/VBCSCompiler.dll")):
+        return "vbcscompiler"
+    if (
+        exe == "dotnet"
+        and first.endswith("/MSBuild.dll")
+        and any(a.lower().startswith("/nodemode:") for a in cmdline[2:])
+    ):
+        return "msbuild"
+    return None
+
+
 def _sdk_of(cmdline: list[str]) -> tuple[str | None, str | None]:
-    """(dotnet root, SDK version) from a server's VBCSCompiler.dll / MSBuild.dll argument."""
-    for arg in cmdline:
-        if arg.endswith(("VBCSCompiler.dll", "MSBuild.dll")):
+    """(dotnet root, SDK version) from a server's VBCSCompiler(.dll) / MSBuild.dll path."""
+    for arg in cmdline[:2]:
+        if arg.endswith(("/VBCSCompiler.dll", "/VBCSCompiler", "/MSBuild.dll")):
             m = _SDK_RE.match(arg)
             if m:
                 return m.group(1), m.group(2)
@@ -674,11 +694,8 @@ def scan_build_servers() -> dict:
             if not info["uids"] or info["uids"].real != uid or not info["cmdline"]:
                 continue
             cmd = " ".join(info["cmdline"])
-            if "VBCSCompiler" in cmd:
-                kind = "vbcscompiler"
-            elif "MSBuild.dll" in cmd and "/nodemode:" in cmd.lower():
-                kind = "msbuild"
-            else:
+            kind = server_kind(info["cmdline"])
+            if kind is None:
                 if BUILD_RE.search(cmd) or (
                     RUN_RE.search(cmd) and now - (info["create_time"] or now) < RUN_BUILD_S
                 ):
