@@ -914,3 +914,44 @@ def test_watch_flags_a_down_box_and_too_many_channels(store):
     msgs = {f.key: f.message for f in found}
     assert msgs["docker.box_down"] == "dockerbox failed 4 probes in a row"
     assert msgs["docker.channels"] == "the dockerbox link holds 180 open channels"
+
+
+B = "/opt/homebrew/Cellar/dotnet/10.0.401/libexec"
+
+
+@pytest.mark.parametrize(
+    ("cmdline", "kind", "sdk"),
+    [
+        (
+            [f"{B}/dotnet", f"{B}/sdk/10.0.401/Roslyn/bincore/VBCSCompiler.dll", "-pipename:x"],
+            "vbcscompiler",
+            (B, "10.0.401"),
+        ),
+        (
+            [f"{B}/sdk/10.0.401/Roslyn/bincore/VBCSCompiler", "-pipename:x"],
+            "vbcscompiler",
+            (B, "10.0.401"),
+        ),
+        (
+            [
+                f"{B}/dotnet",
+                f"{B}/sdk/10.0.401/MSBuild.dll",
+                "/nologo",
+                "/nodemode:1",
+                "/nodeReuse:true",
+            ],
+            "msbuild",
+            (B, "10.0.401"),
+        ),
+        # a build's own MSBuild (no /nodemode:) is not a reusable node
+        ([f"{B}/dotnet", f"{B}/sdk/10.0.401/MSBuild.dll", "proj.csproj"], None, None),
+        # a shell or a search that only mentions the name (seen live on 2026-12-20)
+        (["/bin/zsh", "-c", "ps ax | grep VBCSCompiler"], None, None),
+        (["/usr/bin/grep", "-E", "VBCSCompiler|MSBuild.dll.*nodemode"], None, None),
+        ([], None, None),
+    ],
+)
+def test_server_kind_looks_at_the_program_not_the_text(cmdline, kind, sdk):
+    assert steward.server_kind(cmdline) == kind
+    if sdk:
+        assert steward._sdk_of(cmdline) == sdk
