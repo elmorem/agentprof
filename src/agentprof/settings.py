@@ -194,6 +194,11 @@ def check_data(data: dict) -> list[str]:
             problems.append(
                 f"{s.key}: {_format(raw)} is not valid here; using {_format(value)} instead"
             )
+    rules = (data.get("roles") or {}).get("rules") if isinstance(data.get("roles"), dict) else None
+    if isinstance(rules, list):
+        from agentprof.roles import config_problems
+
+        problems.extend(f"{p} (rule ignored)" for p in config_problems(rules))
     return problems
 
 

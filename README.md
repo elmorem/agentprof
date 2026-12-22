@@ -133,6 +133,7 @@ is `granted − requested` when a `granted` event exists, otherwise `started −
 | `note [job_id] [text…] [--event granted]` | Attach a note / manual `granted` event |
 | `gate --reason R [--running N --limit M] [--session ID]` | Record a limiter rejection (called by the pytest guard hook) |
 | `report [--daily\|--weekly] [--since ISO] [--out F] [--no-save]` | Markdown report |
+| `roles [--all] [--json]` / `roles explain <pid>` / `roles explain -- <command>` | The role of every running process (agent, test-run, compile, build, build-server, language-server, install, dev-server, search, container-vm, system), in any language, and how a command line is read; see "Process roles" |
 | `watch [--minutes 30] [--json]` | Machine health in a few lines: memory (and how long pressure has been up, even while it lasts), load, swap, disk, watched daemons, incidents, runaways, memcap stops, guard refusals (and sessions refused over and over), Docker, steward actions. Exit 0 all clear, 1 something needs a person, 2 the check itself failed. Lines are settings in `[health]`; the collector runs the cheap checks every minute, announces a new finding once and lists open ones in `status` |
 | `incidents [--days N] [--since ISO] [--json]` | Memory-pressure incidents and runaway process groups (kept permanently) |
 | `export [--out F.zip] [--no-db]` | Always-redacted zip: reports, CSV aggregates, config, scrubbed DB copy, manifest |
@@ -271,6 +272,44 @@ rebuilding, not by pulling.
 Environment overrides: `AGENTPROF_HOME`, `AGENTPROF_CONFIG`, `AGENTPROF_INTERVAL_HOST`,
 `AGENTPROF_INTERVAL_PROC`, `AGENTPROF_INTERVAL_DOCKER`, `AGENTPROF_DEBUG=1` (print swallowed
 telemetry errors to stderr).
+
+## Process roles
+
+agentprof is moving from tool names (pytest, dotnet, node) to **roles**: what a process is
+doing, in any language ([plan](docs/plans/2026-12-21-process-roles.md)). Phase 1 adds the
+classifier and `agentprof roles`; nothing acts on roles yet.
+
+- **Program, not text.** A command line is read as a program and its subcommand, looking through
+  wrappers (`env`, `uv run`, `npx`, `bundle exec`) and hosts (`python -m pytest`, `node
+  …/jest.js`, `dotnet …/VBCSCompiler.dll`, `java …GradleDaemon`). `grep pytest` is a search;
+  `sh -c "…"` is never read by its script text. Wrappers and tools are read with their own
+  options (`timeout -s KILL 30 pytest`, `nice -n 10 cargo test`, `pnpm -C dir test`,
+  `xcodebuild -scheme X test`), so an option's value is never mistaken for the program.
+- **Roles and ecosystems are a contract.** Roles: `agent test-run compile build build-server
+  language-server install dev-server search container-vm system other`. Ecosystems: `python
+  node dotnet go rust jvm ruby php elixir swift c`, or none for tools that serve any language
+  (make, grep, an agent, a VM). Every rule has a stable id, such as
+  `dotnet.build-server.vbcscompiler`, shown by `explain`.
+- **Rule packs** for each ecosystem, plus agents (Claude Code, Codex, Cursor, Gemini, Aider …),
+  generic runners (make, just, task), search tools, container VMs (Docker Desktop, OrbStack,
+  Colima) and macOS daemons.
+- **Children inherit** `test-run`, `build` and `install` from their nearest classified ancestor
+  (pytest-xdist workers, Cargo build scripts).
+- **Your own rules** go first, in `config.toml`:
+
+```toml
+[[roles.rules]]
+role = "test-run"
+programs = ["ward"]      # or paths = ["/my/tool/"]; optional subs = ["test"], arg1, words, args
+ecosystem = "python"
+```
+
+A rule that does not make sense (an unknown key, an empty program) is ignored, and
+`agentprof settings check` says why. Guards will see a shell string, not a process;
+`roles.classify_shell` splits it into its commands (`a && b | c`, `sh -c "…"`).
+
+`agentprof roles explain -- cargo +nightly test` shows how a command is read and which rule
+decided.
 
 ## Steward: the actions agentprof takes on its own
 
