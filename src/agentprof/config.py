@@ -323,6 +323,17 @@ class HealthConfig:
 
 
 @dataclass
+class RolesConfig:
+    """Extra rules for the process-role classifier (roles.py), tried before the built-in packs.
+    Each is a table: ``role`` (one of roles.ROLES), ``programs`` (normalized program names)
+    or ``paths`` (substrings of the program's path), and optionally ``subs`` (the first word
+    after the program), ``args`` (words that must all appear; ``x*`` matches a prefix) and
+    ``ecosystem``. Invalid rules are ignored (`agentprof settings check` lists them)."""
+
+    rules: list[dict] = field(default_factory=list)
+
+
+@dataclass
 class OffloadConfig:
     """Weights for the offload-candidate score (spec §G.3)."""
 
@@ -360,6 +371,7 @@ class Config:
     disk: DiskConfig = field(default_factory=DiskConfig)
     steward: StewardConfig = field(default_factory=StewardConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
+    roles: RolesConfig = field(default_factory=RolesConfig)
     offload: OffloadConfig = field(default_factory=OffloadConfig)
     discovery: DiscoveryConfig = field(default_factory=DiscoveryConfig)
     outcome: dict = field(default_factory=lambda: merged_rules(None))
@@ -434,6 +446,7 @@ SECTIONS = (
     "disk",
     "steward",
     "health",
+    "roles",
     "offload",
     "discovery",
 )
@@ -495,6 +508,9 @@ def from_data(data: dict | None, source: str | None, *, apply_env: bool = True) 
     _validate_limits(cfg.limiter, cfg.guards)
     _validate_steward(cfg.steward)
     _validate_health(cfg.health)
+    if not isinstance(cfg.roles.rules, list):
+        cfg.roles.rules = []
+    cfg.roles.rules = [r for r in cfg.roles.rules if isinstance(r, dict)]
     if cfg.privacy.argv_level not in ("category", "normalized", "none"):
         cfg.privacy.argv_level = "category"  # fail closed
     return cfg
@@ -814,6 +830,16 @@ pressure_minutes = 15        # memory pressure at warning or worse this long (al
 runaway_gb = 12.0            # a runaway group at or above this size (compiles reach ~8.7 GB)
 refusals_per_30min = 10      # one session refused by the guards this often per 30 minutes
 memcap_log = "~/Library/Logs/memcap.log"  # memcap's log (`agentprof watch` reads its stops)
+
+[roles]
+# Extra rules for process roles (`agentprof roles`), tried before the built-in packs. Example:
+# [[roles.rules]]
+# role = "test-run"          # agent test-run compile build build-server language-server install
+#                            # dev-server search container-vm system other
+# programs = ["ward"]        # program names (lowercase, no extension), or paths = ["/my/tool/"]
+# subs = []                  # optional: the first word after the program, e.g. ["test"]
+# ecosystem = "python"
+rules = []
 
 [outcome]
 infra_exit_codes = [126, 127]

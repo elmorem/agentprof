@@ -789,6 +789,70 @@ def cmd_watch(a) -> int:
     return 1 if summary["attention"] else 0
 
 
+def cmd_roles(a) -> int:
+    """`agentprof roles`: the role of every running process (process-roles plan, phase 1)."""
+    import json
+
+    from agentprof import config, roles
+
+    clf = roles.classifier_from_config(config.load_safe()[0])
+    words = list(a.words)
+    if words and words[0] == "explain":
+        target = words[1:]
+        if len(target) == 1 and target[0].isdigit():
+            import psutil
+
+            try:
+                proc = psutil.Process(int(target[0]))
+                argv, name = proc.cmdline(), proc.name()
+            except (psutil.Error, OSError) as exc:
+                print(f"cannot read process {target[0]}: {exc}", file=sys.stderr)
+                return 1
+        elif target:
+            argv, name = target, None
+        else:
+            print("usage: agentprof roles explain <pid> | -- <command ...>", file=sys.stderr)
+            return 2
+        out = roles.explain(clf, argv, name)
+        if a.json:
+            print(json.dumps(out, indent=2))
+            return 0
+        print(f"role: {out['role']}" + (f" ({out['ecosystem']})" if out["ecosystem"] else ""))
+        print(f"  program: {out['program']}  subcommand: {out['subcommand'] or '-'}")
+        if out["looked_through"]:
+            print(f"  looked through: {', '.join(out['looked_through'])}")
+        print(f"  rule: {out['rule']}")
+        return 0
+    if words:
+        print("usage: agentprof roles [--all] [--json] | roles explain <pid> | -- <command>",
+              file=sys.stderr)  # fmt: skip
+        return 2
+    rows = roles.scan(clf)
+    if a.json:
+        print(json.dumps(rows if a.all else roles.summarize(rows), indent=2))
+        return 0
+    gib = 1024**3
+    if a.all:
+        for r in sorted(rows, key=lambda r: (r["role"], -r["bytes"])):
+            if r["role"] == "other" and r["bytes"] < 200 * 1024**2:
+                continue
+            eco = f"/{r['ecosystem']}" if r["ecosystem"] else ""
+            print(
+                f"{r['role'] + eco:<26} {r['bytes'] / gib:6.2f} GB  {r['pid']:>6}  {r['program']}"
+            )
+        return 0
+    print(f"{'role':<16} {'procs':>5} {'memory':>9}  ecosystems / biggest programs")
+    for s in roles.summarize(rows):
+        ecos = ", ".join(
+            f"{k} {v}" for k, v in sorted(s["ecosystems"].items(), key=lambda kv: -kv[1])
+        )
+        top = sorted(s["programs"].items(), key=lambda kv: -kv[1])[:3]
+        progs = ", ".join(f"{k} {v / gib:.1f} GB" for k, v in top)
+        detail = "; ".join(x for x in (ecos, progs) if x)
+        print(f"{s['role']:<16} {s['processes']:>5} {s['bytes'] / gib:7.1f} GB  {detail}")
+    return 0
+
+
 # ---------------------------------------------------------------------------- parser
 def build_parser():
     import argparse
@@ -933,6 +997,15 @@ def build_parser():
     s.add_argument("--minutes", type=float, default=30.0, help="look back this far (default 30)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_watch)
+
+    s = sub.add_parser(
+        "roles", help="role of every running process (test-run, compile, build-server, ...)"
+    )
+    s.add_argument("words", nargs="*", metavar="ARGS",
+                   help="explain <pid> | explain -- <command ...>")  # fmt: skip
+    s.add_argument("--all", action="store_true", help="list processes, not a summary")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_roles)
 
     s = sub.add_parser("config", help="show effective configuration")
     s.add_argument("--init", action="store_true", help="write a default config.toml if missing")
