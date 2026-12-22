@@ -185,6 +185,9 @@ def has_tables(conn: sqlite3.Connection) -> bool:
     return n == 2
 
 
+TOP_GROUPS_WINDOW_S = 120
+
+
 def _shift(ts: str, seconds: float) -> str:
     return clock.format_utc(int((clock.parse_utc(ts) + seconds) * 1e9))
 
@@ -204,9 +207,14 @@ def enrich(conn: sqlite3.Connection, inc: dict) -> dict:
     top: list[dict] = []
     worst = inc.get("worst_ts")
     if worst:
+        # The newest full process scan at or before the worst moment. System daemons are
+        # stored at their own times (pgid -1, sysprocs.py); a scan made only of them must not
+        # stand in for the whole machine (12-22: an incident listed mds_stores alone). Full
+        # scans can be a minute or more apart under load, hence the wider window.
         t = conn.execute(
-            "SELECT MAX(ts_utc) FROM process_sample WHERE ts_utc <= ? AND ts_utc >= ?",
-            (worst, _shift(worst, -30)),
+            "SELECT MAX(ts_utc) FROM process_sample WHERE ts_utc <= ? AND ts_utc >= ? "
+            "AND pgid != -1",
+            (worst, _shift(worst, -TOP_GROUPS_WINDOW_S)),
         ).fetchone()[0]
         if t:
             for name, fp, n in conn.execute(
@@ -218,7 +226,7 @@ def enrich(conn: sqlite3.Connection, inc: dict) -> dict:
                 "  AND ts_utc >= ?))) "
                 "AND COALESCE(phys_footprint_u64, rss_u64) IS NOT NULL "
                 "GROUP BY name ORDER BY fp DESC LIMIT ?",
-                (t, worst, _shift(worst, -30), TOP_GROUPS),
+                (t, worst, _shift(worst, -TOP_GROUPS_WINDOW_S), TOP_GROUPS),
             ):
                 top.append({"name": name, "footprint_u64": int(fp or 0), "n": int(n)})
     inc["top_groups_json"] = json.dumps(top)
