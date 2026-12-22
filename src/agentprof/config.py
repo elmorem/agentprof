@@ -261,6 +261,23 @@ class CompilerServersAction:
 
 
 @dataclass
+class HungTestsAction:
+    """Stop hung test runs, in any language: the session that started the run is gone (its
+    parent chain reaches launchd through shells and launchers only), the whole run has used
+    no CPU for ``idle_minutes``, and it started at least ``min_age_hours`` ago. Such a run
+    still holds a test-guard slot. SIGTERM, then SIGKILL after ``grace_s``."""
+
+    mode: str = "dry-run"  # off | dry-run | on
+    idle_minutes: float = 30.0
+    min_age_hours: float = 2.0
+    grace_s: float = 5.0
+    check_every_s: float = 120.0
+    cooldown_min: float = 5.0  # per run
+    max_per_day: int = 3  # per run
+    max_runs_per_day: int = 5  # all runs together
+
+
+@dataclass
 class DockerBoxAction:
     """Keep the remote Docker box link up: probe ``context`` every ``check_every_s``; after
     ``failures`` failed probes in a row, restart the forwarder's LaunchAgent (`launchctl
@@ -301,6 +318,7 @@ class StewardConfig:
     spotlight: SpotlightCheck = field(default_factory=SpotlightCheck)
     compiler_servers: CompilerServersAction = field(default_factory=CompilerServersAction)
     docker_box: DockerBoxAction = field(default_factory=DockerBoxAction)
+    hung_tests: HungTestsAction = field(default_factory=HungTestsAction)
 
 
 @dataclass
@@ -640,6 +658,7 @@ def _validate_steward(st: StewardConfig) -> None:
         (st.spotlight, SpotlightCheck()),
         (st.compiler_servers, CompilerServersAction()),
         (st.docker_box, DockerBoxAction()),
+        (st.hung_tests, HungTestsAction()),
     ):
         allowed = ("off", "on") if isinstance(action, SpotlightCheck) else MODES
         if action.mode not in allowed:
@@ -811,6 +830,22 @@ failures = 3                 # failed probes in a row before a restart
 warn_channels = 150          # a finding when the master holds this many docker.sock channels
 cooldown_min = 15
 max_per_day = 10
+
+[steward.hung_tests]
+# Stop test runs (any language) whose session is gone and that stopped working; they hold a
+# test-guard slot until they end. The whole run goes: SIGTERM, then SIGKILL after grace_s.
+mode = "dry-run"             # off | dry-run | on
+idle_minutes = 30            # no CPU used by the whole run this long ...
+min_age_hours = 2            # ... started at least this long ago ...
+grace_s = 5                  # ... and its parent chain reaches launchd (session gone)
+check_every_s = 120
+cooldown_min = 5             # per run
+max_per_day = 3              # tries per run
+max_runs_per_day = 5         # runs stopped per day, all together
+# Not judged hung: watch modes, report servers, Gradle/Bazel (their work runs in a daemon),
+# anything launchd runs as a job, or a run whose session (terminal, agent) is still open.
+# A run left on purpose (`nohup ... &`, then the terminal closed) does count as orphaned;
+# the idle and age conditions protect it while it still works.
 
 [steward.spotlight]
 # Check that Spotlight is not indexing these folders (report only; exclude them in System

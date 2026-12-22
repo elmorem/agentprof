@@ -181,6 +181,7 @@ class Steward:
             SpotlightCheck(),
             CompilerServers(),
             DockerBox(),
+            HungTests(),
         ]
         self._inflight: set[str] = set()
         # (name, mode, target) -> epochs of counted decisions
@@ -833,6 +834,325 @@ class CompilerServers(Action):
                 note=("idle compiler servers did not stop",
                       f"{len(left)} still running after `dotnet build-server shutdown`.")
                 if left else None,
+            )])  # fmt: skip
+
+        return job
+
+
+# ---------------------------------------------------------------------------- hung test runs
+# Between a test run and launchd only these may stand for the run to count as orphaned: shells
+# and launchers that exist only to start it. Anything else (an agent, a terminal, tmux, an IDE,
+# a CI runner, a program like `go run`) means someone may still be waiting for the result.
+# TODO(roles phase 2): move test_runs() into roles.py as a generic process-group view; the
+# phase-3 gate should then stop counting orphaned runs as taking a slot.
+PASS_THROUGH = frozenset({"sh", "bash", "zsh", "dash", "fish", "login", "uv", "uvx", "make",
+                          "gmake", "just", "task", "npm", "pnpm", "yarn", "npx", "bun", "env",
+                          "timeout", "gtimeout", "nohup", "xargs", "nice", "caffeinate", "time",
+                          "poetry", "hatch", "tox", "nox", "rtk"})  # fmt: skip
+# Runs that are idle by design (watch modes, report servers) or whose work happens in a daemon
+# outside their tree (Gradle, Bazel): never judged hung.
+NEVER_HUNG_PROGRAMS = frozenset({"ng", "karma", "gradle", "gradlew", "gradledaemon", "bazel",
+                                 "bazelisk"})  # fmt: skip
+NEVER_HUNG_ARGS = frozenset({"--watch", "--watchall", "watch", "show-report", "--ui"})
+START_TOLERANCE_S = 0.05
+
+
+def scan_processes() -> dict:
+    """The user's own processes: ``{pid: {ppid, argv, name, cpu_s, started, sid}}``, and the
+    pids launchd runs as jobs under ``"launchd_jobs"``. Other users' processes are left out:
+    agentprof never stops them."""
+    import psutil
+
+    uid, out = os.getuid(), {}
+    for p in psutil.process_iter(["pid", "ppid", "uids", "name", "cmdline", "cpu_times",
+                                  "create_time"]):  # fmt: skip
+        try:
+            info = p.info
+            if not info["uids"] or info["uids"].real != uid:
+                continue
+            cpu = info["cpu_times"]
+            try:
+                sid = os.getsid(info["pid"])
+            except OSError:
+                sid = None
+            out[info["pid"]] = {
+                "ppid": info["ppid"] or 0, "argv": info["cmdline"] or [], "name": info["name"],
+                "cpu_s": round((cpu.user + cpu.system) if cpu else 0.0, 1),
+                "started": info["create_time"] or 0.0, "sid": sid,
+            }  # fmt: skip
+        except (psutil.Error, OSError):
+            continue
+    return {"procs": out, "launchd_jobs": _launchd_jobs()}
+
+
+def _launchd_jobs() -> set[int]:
+    try:
+        r = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    jobs = set()
+    for line in r.stdout.splitlines()[1:]:
+        first = line.split("\t", 1)[0].strip()
+        if first.isdigit():
+            jobs.add(int(first))
+    return jobs
+
+
+def test_runs(
+    procs: dict, classifier=None, launchd_jobs: frozenset | set = frozenset()
+) -> list[dict]:
+    """Test runs among ``procs`` (from :func:`scan_processes`), whatever the language: each is
+    the outermost process with the test-run role and everything under it.
+
+    ``orphaned``: nobody can still be waiting for it. Its parent chain reaches launchd through
+    pass-through processes only; the session it was started in has no live leader outside the
+    run; and launchd does not run it (or its launcher) as a job. ``chain``: the pass-through
+    ancestors that exist only for this run (each has no other child), stopped with it."""
+    from agentprof import roles
+
+    clf = classifier or roles.Classifier.default()
+    tree = {pid: (p["ppid"], p["argv"], p["name"]) for pid, p in procs.items()}
+    cls = clf.classify_tree(tree)
+    kids: dict[int, list[int]] = {}
+    for pid, p in procs.items():
+        kids.setdefault(p["ppid"], []).append(pid)
+    parsed: dict[int, object] = {}
+
+    def program(pid: int) -> str | None:
+        if pid not in parsed:
+            p = procs[pid]
+            parsed[pid] = roles.parse(p["argv"], p["name"])
+        got = parsed[pid]
+        return got.program if got is not None else None
+
+    out = []
+    for pid, c in cls.items():
+        parent = procs[pid]["ppid"]
+        if c.role != "test-run" or (parent in cls and cls[parent].role == "test-run"):
+            continue
+        members, todo = [], [pid]
+        while todo:
+            q = todo.pop()
+            members.append(q)
+            todo.extend(kids.get(q, []))
+        chain, shared, up, below, reached = [], False, parent, pid, False
+        for _ in range(12):
+            if up <= 1:
+                reached = up == 1
+                break
+            if up not in procs:  # another user's process, or gone: not ours to judge
+                break
+            prog = program(up)
+            if cls[up].role == "agent" or prog is None:
+                break
+            if prog not in PASS_THROUGH and cls[up].role != "test-run":
+                break
+            if set(kids.get(up, [])) - {below}:
+                shared = (
+                    True  # it runs other work too: never stopped, and neither is anything above
+                )
+            if not shared:
+                chain.append(up)
+            below, up = up, procs[up]["ppid"]
+        top = chain[-1] if chain else pid
+        sid = procs[pid].get("sid")
+        ours = set(members) | set(chain)
+        leader_alive = sid is not None and sid in procs and sid not in ours
+        orphaned = (
+            reached and not leader_alive and top not in launchd_jobs and pid not in launchd_jobs
+        )
+        argv = [a.lower() for a in procs[pid]["argv"]]
+        never = c.program in NEVER_HUNG_PROGRAMS or any(a in NEVER_HUNG_ARGS for a in argv)
+        out.append({
+            "pid": pid, "started": procs[pid]["started"], "program": c.program,
+            "ecosystem": c.ecosystem, "members": sorted(members), "chain": chain,
+            "orphaned": orphaned, "never_hung": never,
+            "targets": [(m, procs[m]["started"]) for m in sorted(members) + chain],
+            "cpu_s": round(sum(procs[m]["cpu_s"] for m in members), 1),
+            "command": " ".join(procs[pid]["argv"][:6])[:160],
+        })  # fmt: skip
+    return out
+
+
+def _stop(targets: list, *, grace_s: float, kill=os.kill, alive=None, sleep=time.sleep) -> dict:
+    """SIGTERM each (pid, started), wait up to ``grace_s``, SIGKILL any still there. A pid is
+    only signalled while its start time still matches (no harm to a reused pid)."""
+    import signal
+
+    alive = alive or _alive
+    termed, killed, gone, denied = [], [], [], []
+    for pid, started in targets:
+        if not alive(pid, started):
+            gone.append(pid)
+            continue
+        try:
+            kill(pid, signal.SIGTERM)
+            termed.append(pid)
+        except ProcessLookupError:
+            gone.append(pid)
+        except PermissionError:
+            denied.append(pid)
+    waited = 0.0
+    while waited < grace_s and any(alive(p, s) for p, s in targets):
+        sleep(0.5)
+        waited += 0.5
+    for pid, started in targets:
+        if alive(pid, started):
+            try:
+                kill(pid, signal.SIGKILL)
+                killed.append(pid)
+            except (ProcessLookupError, PermissionError):
+                pass
+    left = [pid for pid, started in targets if alive(pid, started)]
+    return {"terminated": termed, "killed": killed, "gone": gone, "denied": denied, "left": left}
+
+
+def _alive(pid: int, started: float) -> bool:
+    import psutil
+
+    try:
+        return abs(psutil.Process(pid).create_time() - started) < START_TOLERANCE_S
+    except (psutil.Error, OSError):
+        return False
+
+
+def _blocked_in(history: dict, now: float, key: tuple, cooldown_min: float, cap: int) -> str | None:
+    """Steward.blocked on a copy of the history, for use off the collector thread."""
+    times = [t for t in history.get(key, []) if t >= now - DAY_S]
+    if times and now - times[-1] < cooldown_min * 60:
+        return f"cooldown ({int((cooldown_min * 60 - (now - times[-1])) / 60) + 1} min left)"
+    if len(times) >= cap:
+        return f"daily cap of {cap} reached"
+    return None
+
+
+class HungTests(Action):
+    """Stop test runs whose session is gone and that stopped working (see HungTestsAction).
+
+    A run hung this way still counts against the test guard's slots: on 2026-12-22 two
+    pytest runs orphaned around 12-10 had held 2 of the 8 slots for 11 days. The whole run is
+    stopped (SIGTERM, then SIGKILL after ``grace_s``), with the shells and launchers that only
+    existed to start it; a check afterwards confirms they are gone. At most one run per check
+    and ``max_runs_per_day`` in all. The idle clock lives in memory: after a collector restart
+    a run must be idle for ``idle_minutes`` again before it is stopped."""
+
+    name = "hung-tests"
+    key = "hung_tests"
+    verify_after_s = 30.0
+
+    def __init__(self, scan: Callable[[], dict] | None = None, stop=None, classifier=None) -> None:
+        super().__init__()
+        self.scan = scan or scan_processes
+        self.stop = stop or _stop
+        self.classifier = classifier  # None: the default packs plus [roles] rules from config
+        self.next_check = 0.0
+        # (pid, started) -> (cpu seconds and member set when the quiet stretch began, its start)
+        self.quiet_since: dict[tuple[int, float], tuple[float, tuple, float]] = {}
+
+    def _classifier(self):
+        if self.classifier is not None:
+            return self.classifier
+        from agentprof import config, roles
+
+        return roles.classifier_from_config(config.load_safe()[0])
+
+    def plan(self, sw, cfg, ctx, *, off):
+        a = cfg.hung_tests
+        now = sw.now()
+        if a.mode == "off":
+            self.status = {}
+            return None
+        if now < self.next_check:
+            return None
+        self.next_check = now + a.check_every_s
+        quiet, settings, mode = dict(self.quiet_since), asdict(a), a.mode
+        # Cooldowns and caps are read here, on the collector thread, from a copy of the history.
+        history = {k: list(v) for k, v in sw.history.items() if k[0] == self.name}
+
+        def job() -> JobResult:
+            seen = self.scan()
+            procs, jobs = seen["procs"], seen.get("launchd_jobs", set())
+            runs = test_runs(procs, self._classifier(), jobs)
+            t = sw.now()
+            fresh, hung = {}, []
+            for r in runs:
+                key = (r["pid"], r["started"])
+                mem = tuple(r["members"])
+                cpu0, mem0, since = quiet.get(key, (r["cpu_s"], mem, t))
+                if abs(r["cpu_s"] - cpu0) > 1.0 or mem != mem0:
+                    cpu0, mem0, since = r["cpu_s"], mem, t  # it worked: a new quiet stretch
+                fresh[key] = (cpu0, mem0, since)
+                r["idle_min"] = round((t - since) / 60, 1)
+                r["age_h"] = round((t - r["started"]) / 3600, 1)
+                if (r["orphaned"] and not r["never_hung"] and t - since >= a.idle_minutes * 60
+                        and t - r["started"] >= a.min_age_hours * 3600):  # fmt: skip
+                    hung.append(r)
+            info = {"quiet": fresh, "runs": len(runs), "orphaned": sum(r["orphaned"] for r in runs),
+                    "hung": len(hung)}  # fmt: skip
+            waiting = []
+            for r in sorted(hung, key=lambda r: r["started"]):
+                target = f"{r['pid']}:{r['started']:.2f}"
+                if off:
+                    waiting.append("off")
+                    break
+                if mode == "dry-run":  # one notice per run, ever
+                    why = _blocked_in(history, t, (self.name, mode, target), 0, 1)
+                else:
+                    every = {
+                        "all": sorted(x for k, v in history.items() if k[1] == mode for x in v)
+                    }
+                    why = (_blocked_in(every, t, "all", 0, a.max_runs_per_day)
+                           or _blocked_in(history, t, (self.name, mode, target), a.cooldown_min,
+                                          a.max_per_day))  # fmt: skip
+                if why:
+                    waiting.append(f"{r['pid']}: {why}")
+                    continue
+                reason = {k: r[k] for k in ("pid", "started", "program", "ecosystem", "members",
+                                            "chain", "targets", "cpu_s", "idle_min", "age_h",
+                                            "command")}  # fmt: skip
+                label = (f"a {r['ecosystem'] + ' ' if r['ecosystem'] else ''}{r['program']} run "
+                         f"(pid {r['pid']}), {r['age_h']:g} h old, idle {r['idle_min']:g} min, "
+                         "its session gone")  # fmt: skip
+                if mode == "dry-run":
+                    return JobResult([Decision(
+                        self.name, "dry-run", "would", reason, settings, target=target,
+                        note=("agentprof would stop a hung test run (dry run)",
+                              f"{label}. Set steward.hung_tests.mode to on to let agentprof do it."),
+                    )], info)  # fmt: skip
+                t0 = time.monotonic()
+                result = self.stop([tuple(x) for x in r["targets"]], grace_s=a.grace_s)
+                ok = not result["left"]
+                # One run per check: the next one waits for the next check (and its own check).
+                return JobResult([Decision(
+                    self.name, "on", "done" if ok else "failed", reason, settings, result,
+                    target=target, duration_ms=int((time.monotonic() - t0) * 1000),
+                    note=("agentprof stopped a hung test run", f"{label}; its test slot is free.")
+                    if ok else ("agentprof could not stop a hung test run",
+                                f"{label}; still running: {result['left']}."),
+                )], info)  # fmt: skip
+            if waiting:
+                info["waiting"] = "; ".join(waiting)
+            return JobResult([], info)
+
+        return job
+
+    def on_result(self, sw, res):
+        self.quiet_since = res.info.get("quiet", self.quiet_since)
+        self.status = {k: v for k, v in res.info.items()
+                       if k in ("runs", "orphaned", "hung", "waiting")}  # fmt: skip
+
+    def verify_job(self, sw, cfg, ctx, v) -> Job:
+        settings = asdict(cfg.hung_tests)
+        before = v["before"]
+
+        def job() -> JobResult:
+            procs = self.scan()["procs"]
+            left = sorted(pid for pid, started in before.get("targets", [])
+                          if pid in procs and abs(procs[pid]["started"] - started) < START_TOLERANCE_S)  # fmt: skip
+            return JobResult([Decision(
+                self.name, "on", "not-verified" if left else "verified", before, settings,
+                {"still_running": left}, target=v["target"], run_id=v["run_id"],
+                note=("a hung test run did not stop", f"Still running: {left}.") if left else None,
             )])  # fmt: skip
 
         return job
