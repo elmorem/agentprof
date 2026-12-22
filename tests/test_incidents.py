@@ -96,12 +96,24 @@ def test_enrich_counts_refusals_top_groups_and_pattern(store):
             (worst, pid, name, gb * GIB),
         )
     store.commit()
+    # A daemon row stored on its own just before the worst moment (sysprocs, pgid -1) must
+    # not replace the full scan as "the" sample (12-22: mds_stores alone was listed).
+    store.begin()
+    store.conn.execute(
+        "INSERT INTO process_sample (ts_utc, mono_ns, host_id, boot_id, pid, ctime_mono_ns, "
+        "pgid, name, rss_u64, attribution) VALUES (?, 0, 'test-host', 1, 99, 0, -1, "
+        "'mds_stores', ?, 'none')",
+        (ts(T0 + 5 * 12 + 4), GIB // 4),
+    )
+    store.commit()
     (inc,) = incidents.detect(store.conn, cfg)
     assert inc["worst_ts"] == worst
+    inc["worst_ts"] = ts(T0 + 5 * 12 + 45)  # worst moment 45 s after the full scan
     incidents.enrich(store.conn, inc)
     assert inc["refusals_total"] == 3 and inc["refusals_memory_pressure"] == 2
     top = json.loads(inc["top_groups_json"])
     assert top[0] == {"name": "Python", "footprint_u64": 15 * GIB, "n": 2}
+    assert [g["name"] for g in top] == ["Python", "2.1.307", "mds_stores"]
     assert inc["pattern"] == "test-load"
 
     store.begin()
