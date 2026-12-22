@@ -962,17 +962,19 @@ def test_server_kind_looks_at_the_program_not_the_text(cmdline, kind, sdk):
 H = 3600.0
 
 
-def _p(ppid, argv, cpu=1.0, started=1_000_000.0 - 20 * H, name=None):
+def _p(ppid, argv, cpu=1.0, started=1_000_000.0 - 20 * H, name=None, sid=None):
     return {"ppid": ppid, "argv": argv, "name": name or argv[0].rsplit("/", 1)[-1], "cpu_s": cpu,
-            "started": started}  # fmt: skip
+            "started": started, "sid": sid}  # fmt: skip
 
 
-def _orphan_run():
+def _orphan_run(pid=53973):
     """The 12-22 case: `uv run pytest tests` whose session died; uv reparented to launchd."""
     return {
         1: _p(0, ["/sbin/launchd"]),
-        53973: _p(1, ["/Users/m/.local/bin/uv", "run", "pytest", "tests", "-q"]),
-        53974: _p(53973, ["/w/.venv/bin/python", "/w/.venv/bin/pytest", "tests", "-q"], cpu=40.0),
+        pid: _p(1, ["/Users/m/.local/bin/uv", "run", "pytest", "tests", "-q"], sid=777),
+        pid + 1: _p(
+            pid, ["/w/.venv/bin/python", "/w/.venv/bin/pytest", "tests"], cpu=40.0, sid=777
+        ),
     }
 
 
@@ -983,38 +985,77 @@ class Stopper:
     def __call__(self, targets, *, grace_s):
         self.calls.append(([p for p, _ in targets], grace_s))
         left = [p for p, _ in targets if p in self.survive]
-        return {"terminated": [p for p, _ in targets], "killed": left, "left": left}
+        return {"terminated": [p for p, _ in targets], "killed": left, "gone": [], "denied": [],
+                "left": left}  # fmt: skip
 
 
-def _ht(procs, stop=None, **over):
+def _ht(procs, stop=None, jobs=(), **over):
+    from agentprof import roles
+
     cfg = _cfg(**{"fseventsd.mode": "off", "hung_tests.mode": "on", **over})
     s, clock = _steward(cfg)
     ht = next(a for a in s.actions if a.name == "hung-tests")
-    ht.scan = lambda: {k: dict(v) for k, v in procs.items()}
+    ht.scan = lambda: {"procs": {k: dict(v) for k, v in procs.items()}, "launchd_jobs": set(jobs)}
     ht.stop = stop or Stopper()
+    ht.classifier = roles.Classifier.default()
     return s, clock, ht
+
+
+def _runs(procs, jobs=()):
+    return {r["pid"]: r for r in steward.test_runs(procs, None, set(jobs))}
 
 
 def test_test_runs_finds_the_run_in_any_language_and_whether_its_session_is_gone():
     procs = {
         **_orphan_run(),
         10: _p(1, ["/Applications/iTerm.app/Contents/MacOS/iTerm2"]),
-        11: _p(10, ["/bin/zsh", "-l"]),
-        12: _p(11, ["/u/.local/share/claude/versions/2.1.341"]),
-        13: _p(12, ["/bin/zsh", "-c", "cargo test"]),
-        14: _p(13, ["cargo", "test"]),
-        15: _p(14, ["/t/target/debug/deps/x-1234", "--test-threads", "4"]),
-        20: _p(11, ["go", "test", "./..."]),  # typed in a terminal: someone is there
-        30: _p(1, ["/bin/sh", "-c", "npx jest"]),
-        31: _p(30, ["node", "/p/node_modules/jest/bin/jest.js"]),
+        11: _p(10, ["/bin/zsh", "-l"], sid=11),
+        12: _p(11, ["/u/.local/share/claude/versions/2.1.341"], sid=11),
+        13: _p(12, ["/bin/zsh", "-c", "cargo test"], sid=11),
+        14: _p(13, ["cargo", "test"], sid=11),
+        15: _p(14, ["/t/target/debug/deps/x-1234", "--test-threads", "4"], sid=11),
+        20: _p(11, ["go", "test", "./..."], sid=11),  # typed in a terminal: someone is there
+        30: _p(1, ["/bin/sh", "-c", "npx jest"], sid=30),
+        31: _p(30, ["node", "/p/node_modules/jest/bin/jest.js"], sid=30),
     }
-    runs = {r["pid"]: r for r in steward.test_runs(procs)}
+    runs = _runs(procs)
     assert set(runs) == {53973, 14, 20, 31}
     assert runs[53973]["orphaned"] and runs[53973]["members"] == [53973, 53974]
     assert runs[53973]["cpu_s"] == 41.0 and runs[53973]["chain"] == []
     assert not runs[14]["orphaned"] and 15 in runs[14]["members"]  # an agent's live run
     assert not runs[20]["orphaned"]  # under a terminal
     assert runs[31]["orphaned"] and runs[31]["chain"] == [30]  # the sh that started it goes too
+
+
+def test_a_launcher_that_runs_other_work_is_never_stopped():
+    procs = {
+        1: _p(0, ["/sbin/launchd"]),
+        40: _p(1, ["bash", "ci.sh"], sid=40),  # a CI script: a slow suite and a deploy step
+        41: _p(40, ["go", "test", "./..."], sid=40),
+        42: _p(40, ["rsync", "-a", "out/", "host:/srv"], cpu=500.0, sid=40),
+        50: _p(1, ["make", "-j4", "all"], sid=50),
+        51: _p(50, ["cargo", "test"], sid=50),
+        52: _p(50, ["cc", "-c", "big.c"], sid=50),  # other work under the same make
+        60: _p(1, ["/bin/sh", "-c", "npx jest"], sid=60),
+        61: _p(60, ["node", "/p/node_modules/jest/bin/jest.js"], sid=60),
+    }
+    runs = _runs(procs)
+    # The script and make still run other work and lead the session: someone is waiting.
+    assert not runs[41]["orphaned"] and runs[41]["chain"] == []
+    assert not runs[51]["orphaned"] and runs[51]["chain"] == []
+    assert runs[61]["orphaned"] and runs[61]["chain"] == [60]  # a shell only for this run goes
+    stopped = {pid for r in runs.values() for pid, _ in r["targets"]}
+    assert not stopped & {40, 42, 50, 52}
+
+
+def test_an_open_session_or_a_launchd_job_is_not_orphaned():
+    nohup = _orphan_run()
+    nohup[777] = _p(1, ["/bin/zsh", "-l"], sid=777)  # the session it was started in is still open
+    assert not _runs(nohup)[53973]["orphaned"]
+    assert not _runs(_orphan_run(), jobs={53973})[53973]["orphaned"]  # launchd runs it as a job
+    watch = _orphan_run()
+    watch[53973]["argv"] = ["npx", "jest", "--watch"]
+    assert _runs(watch)[53973]["never_hung"]
 
 
 def test_an_orphaned_idle_old_run_is_stopped_whole_then_checked():
@@ -1026,7 +1067,7 @@ def test_an_orphaned_idle_old_run_is_stopped_whole_then_checked():
     while not decided:
         decided = _minutes(s, clock, 1)
     (d,) = decided
-    assert (d.name, d.target) == ("hung-tests", "53973")
+    assert (d.name, d.outcome) == ("hung-tests", "done") and d.target.startswith("53973:")
     assert stop.calls == [([53973, 53974], 5.0)]
     assert d.reason["program"] == "pytest" and d.reason["ecosystem"] == "python"
     assert "stopped a hung test run" in d.note[0]
@@ -1035,11 +1076,19 @@ def test_an_orphaned_idle_old_run_is_stopped_whole_then_checked():
     assert (v.outcome, v.run_id) == ("verified", d.run_id)
 
 
-def test_a_run_that_still_uses_cpu_or_is_young_or_owned_is_left_alone():
+def test_a_run_that_still_works_or_is_young_owned_or_watching_is_left_alone():
     procs = _orphan_run()
     s, clock, ht = _ht(procs)
     for _ in range(40):  # it keeps working: each minute it uses CPU
         procs[53974]["cpu_s"] += 5
+        clock.t += 61
+        s.step(_ctx(level=1, gb=0))
+    assert ht.stop.calls == []
+    spawning = _orphan_run()  # no CPU of its own, but its short-lived children come and go
+    s, clock, ht = _ht(spawning)
+    for n in range(40):
+        spawning.pop(60000 + n - 1, None)
+        spawning[60000 + n] = _p(53974, ["bats", "t.bats"], sid=777)
         clock.t += 61
         s.step(_ctx(level=1, gb=0))
     assert ht.stop.calls == []
@@ -1057,9 +1106,9 @@ def test_a_run_that_still_uses_cpu_or_is_young_or_owned_is_left_alone():
     assert ht.stop.calls == []
 
 
-def test_hung_tests_dry_run_never_stops_and_the_off_switch_holds(tmp_path, monkeypatch):
+def test_hung_tests_dry_run_says_so_once_per_run_and_the_off_switch_holds(monkeypatch):
     s, clock, ht = _ht(_orphan_run(), **{"hung_tests.mode": "dry-run"})
-    decided = _minutes(s, clock, 35)
+    decided = _minutes(s, clock, 300)
     assert [d.outcome for d in decided] == ["would"] and ht.stop.calls == []
     assert "would stop a hung test run" in decided[0].note[0]
     monkeypatch.setattr(steward, "is_off", lambda: True)
@@ -1068,13 +1117,23 @@ def test_hung_tests_dry_run_never_stops_and_the_off_switch_holds(tmp_path, monke
     assert "off" in ht.status.get("waiting", "")
 
 
+def test_one_run_per_check_and_a_daily_cap_for_all_runs():
+    procs = {**_orphan_run(53973), **_orphan_run(60000), **_orphan_run(61000)}
+    stop = Stopper(survive={53974, 60001, 61001})  # none will stop: each is tried and fails
+    s, clock, _ = _ht(procs, stop, **{"hung_tests.max_runs_per_day": 2})
+    decided = _minutes(s, clock, 40)
+    stopped = [d for d in decided if d.outcome in ("done", "failed")]
+    assert len(stopped) == 2  # the daily cap for all runs together
+    assert len({d.target for d in stopped}) == 2  # one run per check, oldest first
+
+
 def test_a_run_that_will_not_stop_is_reported_and_retried_after_its_cooldown():
     stop = Stopper(survive={53974})
     s, clock, _ = _ht(_orphan_run(), stop)
     decided = _minutes(s, clock, 40)
     failed = [d for d in decided if d.outcome == "failed"]
     assert failed and "could not stop" in failed[0].note[0]
-    assert len(stop.calls) == len(failed) and len(failed) <= 3  # cooldown 5 min per run
+    assert len(stop.calls) == len(failed) and len(failed) <= 3  # cooldown 5 min, 3 tries per run
 
 
 def test_stop_terms_then_kills_only_matching_pids():
@@ -1084,11 +1143,10 @@ def test_stop_terms_then_kills_only_matching_pids():
         sent.append((pid, int(sig)))
         if int(sig) == 15 and pid == 1:
             state[1] = False  # 1 exits on SIGTERM; 2 ignores it
-
         if int(sig) == 9:
             state[pid] = False
 
     out = steward._stop([(1, 5.0), (2, 6.0), (3, 7.0)], grace_s=1.0, kill=kill,
                         alive=lambda p, s: state[p], sleep=lambda _: None)  # fmt: skip
     assert sent == [(1, 15), (2, 15), (2, 9)]  # 3 had already gone (or its pid was reused)
-    assert out == {"terminated": [1, 2], "killed": [2], "left": []}
+    assert out == {"terminated": [1, 2], "killed": [2], "gone": [3], "denied": [], "left": []}

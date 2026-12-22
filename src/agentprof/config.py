@@ -273,7 +273,8 @@ class HungTestsAction:
     grace_s: float = 5.0
     check_every_s: float = 120.0
     cooldown_min: float = 5.0  # per run
-    max_per_day: int = 20  # per run
+    max_per_day: int = 3  # per run
+    max_runs_per_day: int = 5  # all runs together
 
 
 @dataclass
@@ -839,7 +840,12 @@ min_age_hours = 2            # ... started at least this long ago ...
 grace_s = 5                  # ... and its parent chain reaches launchd (session gone)
 check_every_s = 120
 cooldown_min = 5             # per run
-max_per_day = 20
+max_per_day = 3              # tries per run
+max_runs_per_day = 5         # runs stopped per day, all together
+# Not judged hung: watch modes, report servers, Gradle/Bazel (their work runs in a daemon),
+# anything launchd runs as a job, or a run whose session (terminal, agent) is still open.
+# A run left on purpose (`nohup ... &`, then the terminal closed) does count as orphaned;
+# the idle and age conditions protect it while it still works.
 
 [steward.spotlight]
 # Check that Spotlight is not indexing these folders (report only; exclude them in System
