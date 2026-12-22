@@ -216,6 +216,16 @@ def _steward_lines(st: dict | None) -> list[str]:
         if cs.get("waiting"):
             line += f" · waiting: {cs['waiting']}"
         out.append(line)
+    ht = st.get("hung_tests") or {}
+    if ht.get("mode") not in (None, "off") and "runs" in ht:
+        line = f"  steward: hung tests {ht.get('mode')} · {ht['runs']} test run(s)"
+        if ht.get("orphaned"):
+            line += f", {ht['orphaned']} orphaned"
+        if ht.get("hung"):
+            line += f", {ht['hung']} hung"
+        if ht.get("waiting"):
+            line += f" · waiting: {ht['waiting']}"
+        out.append(line)
     box = st.get("docker_box") or {}
     if box.get("mode") not in (None, "off") and "answers" in box:
         state = "answers" if box["answers"] else f"NOT answering ({box.get('failed')} in a row)"
