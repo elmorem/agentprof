@@ -282,9 +282,17 @@ classifier and `agentprof roles`; nothing acts on roles yet.
 - **Program, not text.** A command line is read as a program and its subcommand, looking through
   wrappers (`env`, `uv run`, `npx`, `bundle exec`) and hosts (`python -m pytest`, `node
   …/jest.js`, `dotnet …/VBCSCompiler.dll`, `java …GradleDaemon`). `grep pytest` is a search;
-  `sh -c "…"` is never read by its script text.
-- **Rule packs** for agents, python, node, dotnet, go, rust, jvm, ruby, php, elixir and native
-  toolchains, plus search tools, container VMs and macOS daemons.
+  `sh -c "…"` is never read by its script text. Wrappers and tools are read with their own
+  options (`timeout -s KILL 30 pytest`, `nice -n 10 cargo test`, `pnpm -C dir test`,
+  `xcodebuild -scheme X test`), so an option's value is never mistaken for the program.
+- **Roles and ecosystems are a contract.** Roles: `agent test-run compile build build-server
+  language-server install dev-server search container-vm system other`. Ecosystems: `python
+  node dotnet go rust jvm ruby php elixir swift c`, or none for tools that serve any language
+  (make, grep, an agent, a VM). Every rule has a stable id, such as
+  `dotnet.build-server.vbcscompiler`, shown by `explain`.
+- **Rule packs** for each ecosystem, plus agents (Claude Code, Codex, Cursor, Gemini, Aider …),
+  generic runners (make, just, task), search tools, container VMs (Docker Desktop, OrbStack,
+  Colima) and macOS daemons.
 - **Children inherit** `test-run`, `build` and `install` from their nearest classified ancestor
   (pytest-xdist workers, Cargo build scripts).
 - **Your own rules** go first, in `config.toml`:
@@ -292,9 +300,13 @@ classifier and `agentprof roles`; nothing acts on roles yet.
 ```toml
 [[roles.rules]]
 role = "test-run"
-programs = ["ward"]      # or paths = ["/my/tool/"]; optional subs = ["test"], args = ["--ci"]
+programs = ["ward"]      # or paths = ["/my/tool/"]; optional subs = ["test"], arg1, words, args
 ecosystem = "python"
 ```
+
+A rule that does not make sense (an unknown key, an empty program) is ignored, and
+`agentprof settings check` says why. Guards will see a shell string, not a process;
+`roles.classify_shell` splits it into its commands (`a && b | c`, `sh -c "…"`).
 
 `agentprof roles explain -- cargo +nightly test` shows how a command is read and which rule
 decided.

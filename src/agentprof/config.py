@@ -325,10 +325,11 @@ class HealthConfig:
 @dataclass
 class RolesConfig:
     """Extra rules for the process-role classifier (roles.py), tried before the built-in packs.
-    Each is a table: ``role`` (one of roles.ROLES), ``programs`` (normalized program names)
-    or ``paths`` (substrings of the program's path), and optionally ``subs`` (the first word
-    after the program), ``args`` (words that must all appear; ``x*`` matches a prefix) and
-    ``ecosystem``. Invalid rules are ignored (`agentprof settings check` lists them)."""
+    Each is a table: ``role`` (one of roles.ROLES), ``programs`` (program names) or ``paths``
+    (substrings of the program's path), and optionally ``subs`` (the subcommand), ``arg1`` (the
+    word after it), ``words`` (any positional word), ``args`` (words that must all appear),
+    ``ecosystem`` (one of roles.ECOSYSTEMS) and ``id``; ``x*`` matches a prefix and ``*x`` a
+    suffix. Invalid rules are ignored; `agentprof settings check` lists them."""
 
     rules: list[dict] = field(default_factory=list)
 

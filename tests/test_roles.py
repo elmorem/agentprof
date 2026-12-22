@@ -142,16 +142,16 @@ DN = "/opt/homebrew/Cellar/dotnet/10.0.401/libexec"
             "language-server",
             "jvm",
         ),
-        # ruby, php, elixir, native
+        # ruby, php, elixir, swift, c, generic runners
         (["bundle", "exec", "rspec", "spec/x_spec.rb"], "test-run", "ruby"),
         (["bundle", "install"], "install", "ruby"),
         (["vendor/bin/phpunit"], "test-run", "php"),
         (["mix", "test"], "test-run", "elixir"),
-        (["make", "test"], "test-run", "native"),
-        (["make", "-j8"], "build", "native"),
-        (["cmake", "--build", "build"], "build", "native"),
-        (["swift", "test"], "test-run", "native"),
-        (["/usr/bin/clang", "-c", "x.c"], "compile", "native"),
+        (["make", "test"], "test-run", ""),
+        (["make", "-j8"], "build", ""),
+        (["cmake", "--build", "build"], "build", "c"),
+        (["swift", "test"], "test-run", "swift"),
+        (["/usr/bin/clang", "-c", "x.c"], "compile", "c"),
         # agents
         (["/Users/m/.local/share/claude/versions/2.1.341", "--resume"], "agent", ""),
         (["claude"], "agent", ""),
@@ -211,7 +211,7 @@ def test_children_inherit_test_run_and_build_but_not_agent():
         30: (10, ["/bin/zsh", "-c", "ls"], "zsh"),
     }
     r = C.classify_tree(procs)
-    assert r[12].role == "test-run" and r[12].rule == "python:test-run:pytest"
+    assert r[12].role == "test-run" and r[12].rule == "python.test-run.pytest"
     assert (r[13].role, r[13].rule) == ("test-run", "inherited:12")
     assert (r[14].role, r[14].rule) == ("test-run", "inherited:12")  # through another worker
     assert r[21].role == "compile"  # a classified child keeps its own role
@@ -249,14 +249,14 @@ def test_rules_from_settings(write_config):
                  '[[roles.rules]]\nrole = "bogus"\nprograms = ["x"]\n')  # fmt: skip
     clf = roles.classifier_from_config(config.load())
     assert clf.classify(["ward"]).role == "test-run"
-    assert len([r for r in clf.rules if r.id.startswith("user:")]) == 1
+    assert len([r for r in clf.rules if r.id.startswith("user.")]) == 1
 
 
 def test_explain_shows_how_a_command_is_read():
     out = roles.explain(C, ["uv", "run", "python", "-m", "pytest", "-x"])
     assert out["program"] == "pytest" and out["role"] == "test-run"
     assert out["looked_through"] == ["uv run", "python"]
-    assert out["rule"] == "python:test-run:pytest"
+    assert out["rule"] == "python.test-run.pytest"
 
 
 def test_scan_runs_on_this_machine():
@@ -276,3 +276,153 @@ def test_cli_roles_summary_explain_and_json():
     data = json.loads(ap("roles", "--json").stdout)
     assert isinstance(data, list) and "processes" in data[0]
     assert ap("roles", "explain").returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("cmd", "role"),
+    [
+        # wrappers with their own options (review of PR #16)
+        ("timeout 600 pytest", "test-run"),
+        ("timeout -s KILL 30 pytest", "test-run"),
+        ("nice -n 10 cargo test", "test-run"),
+        ("sudo -u x pytest", "test-run"),
+        ("env -u FOO pytest", "test-run"),
+        ("env -C dir A=1 pytest", "test-run"),
+        ("flock /tmp/l pytest", "test-run"),
+        ("uvx --from x pytest", "test-run"),
+        ("xcrun --sdk macosx clang -c x.c", "compile"),
+        ("time -p make", "build"),
+        ("xargs -n 1 rg foo", "search"),
+        # a tool's own options before its subcommand
+        ("pnpm -C dir test", "test-run"),
+        ("pnpm --filter a test", "test-run"),
+        ("npm --prefix dir test", "test-run"),
+        ("go -C dir test", "test-run"),
+        ("cargo --manifest-path x test", "test-run"),
+        ("mvn -pl x test", "test-run"),
+        ("mvn -T 4 test", "test-run"),
+        ("make -C dir check", "test-run"),
+        ("make -f Makefile test", "test-run"),
+        ("xcodebuild -scheme X test", "test-run"),
+        ("gradle :app:test", "test-run"),
+        # more runners and short forms
+        ("cargo t", "test-run"),
+        ("bun test", "test-run"),
+        ("bun install", "install"),
+        ("bun run dev", "dev-server"),
+        ("dotnet watch test", "test-run"),
+        ("bazel test //...", "test-run"),
+        ("node --test", "test-run"),
+        ("npm run-script test", "test-run"),
+        ("yarn workspace a test", "test-run"),
+        ("hatch test", "test-run"),
+        ("pipx run pytest", "test-run"),
+        ("node /p/node_modules/@playwright/test/cli.js test", "test-run"),
+        ("node -r ts-node/register /p/node_modules/jest/bin/jest.js", "test-run"),
+        ("python -m py.test", "test-run"),
+        ("pytest-3", "test-run"),
+        ("claude-code", "agent"),
+        ("/Applications/Docker.app/Contents/MacOS/com.docker.backend", "container-vm"),
+        # look-alikes that a guard must not refuse
+        ("uv run --with pytest python app.py", "other"),
+        ("npx --package jest eslint .", "other"),
+        ("command -v pytest", "other"),
+        ("python app.py -m pytest", "other"),
+        ("gradle build -x test", "build"),
+        ("npm run lint -- tests/", "other"),
+        ("npm run format test/", "other"),
+        ("node --require x script.js", "other"),
+        ("rtk git status", "other"),
+    ],
+)
+def test_options_and_wrappers(cmd, role):
+    c = C.classify(cmd.split())
+    assert c.role == role, (cmd, c)
+
+
+def test_python_module_keeps_its_full_name():
+    assert C.classify(["python", "-m", "tools.check_contracts"]).program == "tools.check_contracts"
+    assert C.classify(["python", "-m", "pkg.__main__"]).program == "pkg"
+
+
+def test_odd_argv_entries_do_not_crash():
+    assert C.classify([1, 2]).role == "other"  # type: ignore[list-item]
+    assert C.classify([b"pytest"]).role == "other"  # type: ignore[list-item]
+    assert C.classify(["", "pytest"]).role == "test-run"
+
+
+def test_classify_shell_splits_commands_and_looks_inside_sh_c():
+    def roles_of(s):
+        return [(c.role, c.program) for c in roles.classify_shell(C, s)]
+
+    assert roles_of('bash -c "pytest -n 8"') == [("test-run", "pytest")]
+    assert roles_of("cd x && timeout 30 pytest -x 2>&1 | tail -5") == [
+        ("other", "cd"),
+        ("test-run", "pytest"),
+        ("other", "tail"),
+    ]
+    assert roles_of("echo $(grep pytest f)") == [("other", "echo"), ("search", "grep")]
+    assert roles_of("cargo test > out.log; go test ./...") == [
+        ("test-run", "cargo"),
+        ("test-run", "go"),
+    ]
+    assert roles.classify_shell(C, "grep 'unclosed") == []  # unparseable: a guard allows
+
+
+def test_pack_rule_ids_are_unique_and_named():
+    ids = [r.id for pack in roles.PACKS.values() for r in pack]
+    assert len(ids) == len(set(ids))
+    assert "dotnet.build-server.vbcscompiler" in ids and "agents.agent.claude" in ids
+    assert all(r.ecosystem in roles.ECOSYSTEMS for pack in roles.PACKS.values() for r in pack)
+
+
+@pytest.mark.parametrize(
+    ("d", "problem"),
+    [
+        ({"role": "build", "paths": [""]}, "non-empty"),
+        ({"role": "build", "programs": ["  "]}, "non-empty"),
+        ({"role": "build", "programs": [True]}, "non-empty"),
+        ({"role": "build", "program": ["x"]}, "unknown key"),
+        ({"role": "build", "programs": ["x"], "ecosystem": "cobol"}, "ecosystem"),
+        ({"role": "nonsense", "programs": ["x"]}, "role"),
+        ({"role": "build"}, "programs or paths"),
+        ("build", "table"),
+    ],
+)
+def test_bad_user_rules_are_explained_and_dropped(d, problem):
+    assert problem in (roles.rule_problem(d) or "")
+    assert rule_from_dict(d) is None
+
+
+def test_user_rule_paths_as_a_string_is_one_path_not_characters():
+    r = rule_from_dict({"role": "build", "paths": "/my/tool/"})
+    assert r is not None and r.paths == ("/my/tool/",)
+    clf = Classifier.default([r])
+    assert clf.classify(["vim", "x"]).role == "other"
+    assert clf.classify(["/opt/my/tool/run"]).role == "build"
+
+
+def test_user_rule_programs_are_normalized():
+    r = rule_from_dict({"role": "test-run", "programs": ["/usr/local/bin/Ward.exe"]})
+    assert Classifier.default([r]).classify(["ward"]).role == "test-run"
+
+
+def test_a_rule_matching_other_stops_inheritance():
+    keep = rule_from_dict({"role": "other", "programs": ["helper"]})
+    clf = Classifier.default([keep])
+    procs = {
+        1: (0, ["cargo", "test"], "cargo"),
+        2: (1, ["helper"], "helper"),
+        3: (1, ["unknown"], "unknown"),
+    }
+    r = clf.classify_tree(procs)
+    assert r[2].role == "other" and r[3].role == "test-run"
+    assert r[3].root == 1 and r[1].root == 1
+
+
+def test_settings_check_lists_bad_role_rules(write_config):
+    from agentprof import settings
+
+    write_config('[[roles.rules]]\nrole = "test-run"\nprogram = ["ward"]\n')
+    probs = settings.check()
+    assert any("roles.rules[0]" in p and "unknown key" in p for p in probs), probs

@@ -44,15 +44,15 @@ meaning in every language, so limits, alerts, actions and reports are written on
 | `other` | anything else | |
 
 Roles are what agentprof reasons with; the ecosystem (python, node, dotnet, go, rust, jvm, ruby,
-swift, c) is a second label kept for reports ("rust test runs held 40 GB on Tuesday").
+php, elixir, swift, c, or none for make, grep, agents and VMs) is a second label kept for reports ("rust test runs held 40 GB on Tuesday").
 
 ## 3. How a process gets its role
 
 One classifier, used everywhere (sampler, runaway grouping, guards, memcap, steward, reports):
 
 - **Rules, not code.** A rule matches the executable's basename, its first few arguments (the
-  subcommand: `cargo test`, `go test`, `dotnet test`), and optionally the parent chain (a
-  `python` whose parent is a `test-run`). Rules come in **packs** per ecosystem, shipped with
+  subcommand: `cargo test`, `go test`, `dotnet test`); a process no rule matches inherits from
+  its ancestors (a `python` whose parent is a `test-run`, below). Every rule has a stable id. Rules come in **packs** per ecosystem, shipped with
   agentprof, and users add or override rules in `config.toml` (`[roles.rules]`).
 - **Program, not text.** A rule looks at the program and its arguments as separate words, never
   at the whole command line as one string; that is what made a `grep pytest` count as a test

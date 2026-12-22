@@ -814,6 +814,12 @@ def cmd_roles(a) -> int:
             print("usage: agentprof roles explain <pid> | -- <command ...>", file=sys.stderr)
             return 2
         out = roles.explain(clf, argv, name)
+        if len(target) == 1 and target[0].isdigit():
+            # A live process may inherit its role from an ancestor (a test run's workers).
+            row = next((r for r in roles.scan(clf) if r["pid"] == int(target[0])), None)
+            if row and row["rule"].startswith("inherited:"):
+                out.update(own_role=out["role"], role=row["role"], ecosystem=row["ecosystem"],
+                           rule=row["rule"])  # fmt: skip
         if a.json:
             print(json.dumps(out, indent=2))
             return 0
@@ -822,6 +828,8 @@ def cmd_roles(a) -> int:
         if out["looked_through"]:
             print(f"  looked through: {', '.join(out['looked_through'])}")
         print(f"  rule: {out['rule']}")
+        if "own_role" in out:
+            print(f"  (on its own it would be {out['own_role']}; it inherits from its ancestor)")
         return 0
     if words:
         print("usage: agentprof roles [--all] [--json] | roles explain <pid> | -- <command>",
@@ -841,7 +849,7 @@ def cmd_roles(a) -> int:
                 f"{r['role'] + eco:<26} {r['bytes'] / gib:6.2f} GB  {r['pid']:>6}  {r['program']}"
             )
         return 0
-    print(f"{'role':<16} {'procs':>5} {'memory':>9}  ecosystems / biggest programs")
+    print(f"{'role':<16} {'procs':>5} {'groups':>6} {'memory':>9}  ecosystems / biggest programs")
     for s in roles.summarize(rows):
         ecos = ", ".join(
             f"{k} {v}" for k, v in sorted(s["ecosystems"].items(), key=lambda kv: -kv[1])
@@ -849,7 +857,9 @@ def cmd_roles(a) -> int:
         top = sorted(s["programs"].items(), key=lambda kv: -kv[1])[:3]
         progs = ", ".join(f"{k} {v / gib:.1f} GB" for k, v in top)
         detail = "; ".join(x for x in (ecos, progs) if x)
-        print(f"{s['role']:<16} {s['processes']:>5} {s['bytes'] / gib:7.1f} GB  {detail}")
+        print(
+            f"{s['role']:<16} {s['processes']:>5} {s['groups']:>6} {s['bytes'] / gib:7.1f} GB  {detail}"
+        )
     return 0
 
 
