@@ -127,7 +127,7 @@ def test_incidents_runaways_refusals_and_repeat_sessions(store):
     assert "guards.repeat" not in _keys(found)
 
 
-def test_repeat_refused_session_is_named_from_its_transcript(store):
+def test_repeat_refused_session_is_named_only_for_watch(store):
     import json
     import os
     from pathlib import Path
@@ -149,13 +149,26 @@ def test_repeat_refused_session_is_named_from_its_transcript(store):
             "'memory_pressure', 'pytest', ?, 'pytest-guard')",
             (f"b{i}", now, hash_value(sid)),
         )
+    short = hash_value(sid)[:8]
+    # assess (the collector: logged, banners, export) keeps the hash only.
     details, found = _assess(store)
     msg = next(f.message for f in found if f.key == "guards.repeat")
+    assert msg == f"sessions refused over and over: {short} 12x"
+    assert details["repeat_refused_sessions"] == [{"session": short, "n": 12}]
+    # `watch` names it on screen.
+    named = watchreport._name_refused_sessions(details, found)
+    msg = next(f.message for f in named if f.key == "guards.repeat")
     assert msg == "sessions refused over and over: DM-3a runtime (dash-agents-dm-3a-8821) 12x"
-    assert details["repeat_refused_sessions"] == [{
-        "session": hash_value(sid)[:8], "n": 12,
-        "title": "DM-3a runtime", "folder": "dash-agents-dm-3a-8821",
-    }]  # fmt: skip
+    assert details["repeat_refused_sessions"] == [
+        {"session": short, "n": 12, "title": "DM-3a runtime", "folder": "dash-agents-dm-3a-8821"}
+    ]
+
+
+def test_naming_leaves_findings_alone_when_nothing_matches(store):
+    details = {"repeat_refused_sessions": [{"session": "abcdef12", "n": 9}]}
+    found = [watchreport.Finding("guards.repeat", "sessions refused over and over: abcdef12 9x")]
+    assert watchreport._name_refused_sessions(details, found) == found
+    assert watchreport._name_refused_sessions({}, found) == found
 
 
 def test_status_file_findings_daemon_disk_settings_and_docker(store):

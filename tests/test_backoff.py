@@ -39,7 +39,7 @@ def test_advice_escalates_per_session_and_only_counts_recent(ap_home):
     # Twenty minutes later the old refusals no longer count towards the wait.
     assert backoff.advice("memory_pressure", "s1", now=t0 + 1260).startswith("Wait 2 minutes")
     # The file holds the hashed session id, never the raw one.
-    names = sorted(p.name for p in backoff.backoff_dir().iterdir())
+    names = sorted(p.name for p in backoff.backoff_dir().glob("*.json"))
     assert names == sorted([f"{hash_value('s1')}.json", f"{hash_value('s2')}.json"])
 
 
@@ -68,21 +68,84 @@ def test_unwritable_state_falls_back_to_old_advice(ap_home, monkeypatch):
     assert backoff.advice("memory_pressure", "s1") == backoff.DEFAULT_ADVICE
 
 
-def _gate(*args):
+def _cli(*args, env_extra=None):
+    import os
+
+    env = {**os.environ, **(env_extra or {})}
     return subprocess.run(
-        [sys.executable, "-m", "agentprof", "gate", *args],
-        capture_output=True, text=True, check=False,
+        [sys.executable, "-m", "agentprof", *args],
+        capture_output=True, text=True, check=False, env=env,
     )  # fmt: skip
 
 
-def test_gate_prints_backoff_only_when_asked(ap_home):
-    quiet = _gate("--reason", "memory_pressure", "--session", "s9")
-    assert quiet.returncode == 0 and quiet.stdout == ""
-    first = _gate("--reason", "memory_pressure", "--session", "s9", "--print-backoff")
-    second = _gate("--reason", "memory_pressure", "--session", "s9", "--print-backoff")
-    assert first.stdout.strip() == "Wait 2 minutes before retrying."
+def test_backoff_command_prints_the_growing_wait(ap_home):
+    first = _cli("backoff", "--reason", "memory_pressure", "--session", "s9")
+    second = _cli("backoff", "--reason", "memory_pressure", "--session", "s9")
+    assert first.returncode == 0 and first.stdout.strip() == "Wait 2 minutes before retrying."
     assert second.stdout.startswith("Wait 3 minutes before retrying.")
-    cov = _gate("--reason", "coverage", "--session", "s9", "--print-backoff")
+    cov = _cli("backoff", "--reason", "coverage", "--session", "s9")
     assert cov.returncode == 0 and cov.stdout == ""
-    warned = _gate("--reason", "memory_pressure", "--decision", "warned", "--print-backoff")
-    assert warned.stdout == ""
+
+
+def test_backoff_command_falls_back_to_the_env_session(ap_home):
+    env = {"CLAUDE_CODE_SESSION_ID": "env-session"}
+    _cli("backoff", "--reason", "concurrency", env_extra=env)
+    again = _cli("backoff", "--reason", "concurrency", env_extra=env)
+    assert again.stdout.startswith("Wait 3 minutes")
+
+
+def test_gate_stays_telemetry_only(ap_home):
+    out = _cli("gate", "--reason", "memory_pressure", "--session", "s9")
+    assert out.returncode == 0 and out.stdout == ""
+    assert not backoff.backoff_dir().exists()
+
+
+def test_parallel_refusals_of_one_session_are_all_counted(ap_home):
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "agentprof",
+                "backoff",
+                "--reason",
+                "concurrency",
+                "--session",
+                "par",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        for _ in range(6)
+    ]
+    for p in procs:
+        p.wait(timeout=60)
+    import json
+
+    times = json.loads((backoff.backoff_dir() / f"{hash_value('par')}.json").read_text())
+    assert len(times) == 6
+
+
+def test_prune_removes_only_old_files(ap_home):
+    import os
+
+    backoff.advice("memory_pressure", "old", now=1000.0)
+    backoff.advice("memory_pressure", "new", now=1000.0)
+    d = backoff.backoff_dir()
+    stray = d / ".abc.123.tmp"
+    stray.write_text("[]")
+    old_t = 1000.0 - backoff.KEEP_S - 60
+    for p in d.iterdir():
+        if p.name.startswith(hash_value("old")) or p.name == stray.name:
+            os.utime(p, (old_t, old_t))
+        else:
+            os.utime(p, (1000.0, 1000.0))
+    assert backoff.prune(now=1000.0) == 3  # old .json, old .lock, stray temp
+    assert sorted(p.name for p in d.iterdir()) == sorted(
+        [f"{hash_value('new')}.json", f"{hash_value('new')}.lock"]
+    )
+
+
+def test_prune_without_directory(ap_home):
+    assert backoff.prune() == 0

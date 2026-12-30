@@ -330,6 +330,21 @@ def cmd_note(a) -> int:
     return 0
 
 
+def cmd_backoff(a) -> int:
+    """Print the retry advice for one refusal. Separate from `gate` so `gate` stays telemetry
+    only, and a guard calling an agentprof without this command still records its refusal."""
+    from agentprof import backoff
+
+    session = a.session or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    try:
+        line = backoff.advice(a.reason, session)
+    except Exception:
+        line = backoff.DEFAULT_ADVICE
+    if line:
+        print(line)
+    return 0
+
+
 def cmd_gate(a) -> int:
     from agentprof import gates
 
@@ -343,15 +358,6 @@ def cmd_gate(a) -> int:
         source=a.source,
         decision=a.decision,
     )
-    if a.print_backoff and a.decision == "rejected":
-        from agentprof import backoff
-
-        try:
-            line = backoff.advice(a.reason, a.session or None)
-        except Exception:
-            line = backoff.DEFAULT_ADVICE
-        if line:
-            print(line)
     return 0  # never affects the caller
 
 
@@ -944,12 +950,15 @@ def build_parser():
     s.add_argument(
         "--decision", default="rejected", help="rejected | warned (a warning refuses nothing)"
     )
-    s.add_argument(
-        "--print-backoff",
-        action="store_true",
-        help="print how long this session should wait before retrying (grows with each refusal)",
-    )
     s.set_defaults(func=cmd_gate)
+
+    s = sub.add_parser(
+        "backoff",
+        help="print how long a refused session should wait before retrying (called by the guards)",
+    )
+    s.add_argument("--reason", default="concurrency", help="the refusal's reason, as for `gate`")
+    s.add_argument("--session", help="Claude Code session id (hashed before storage)")
+    s.set_defaults(func=cmd_backoff)
 
     s = sub.add_parser("report", help="Markdown report to stdout and reports/")
     g = s.add_mutually_exclusive_group()

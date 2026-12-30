@@ -107,18 +107,23 @@ fails.
 **Growing back-off (2026-12-30; both guards; originals kept as `*.bak-2026-12-30-pre-backoff`).**
 Every busy-machine refusal used to say "wait 60-120 seconds"; agents retried every half minute
 anyway, and on 2026-12-30 two sessions were refused 23 and 15 times in about ten minutes while
-memory pressure was at warning. The guards now call `agentprof gate ... --print-backoff` and
-print its answer: the wait grows with each refusal of that session in the last 15 minutes
-(2, 3, 5, 5, then 10 minutes) and from the second refusal on the line says which refusal this
-is. Only refusals that waiting can fix get it (memory pressure, load, concurrency, total memory);
-`-n` and `--cov` refusals keep their own text. The count lives in `<home>/backoff/<session
-hash>.json`; if agentprof is missing or fails, the guard prints the old "wait 60-120 seconds".
+memory pressure was at warning. After recording the refusal with `agentprof gate` (unchanged,
+telemetry only) the guards now call `agentprof backoff --reason R --session S` and print its
+answer: the wait grows with each refusal of that session in the last 15 minutes (2, 3, 5, 5,
+then 10 minutes) and from the second refusal on the line says which refusal this is. Only
+refusals that waiting can fix get it (memory pressure, load, concurrency, total memory); `-n`
+and `--cov` refusals keep their own text. The count lives in `<home>/backoff/<session
+hash>.json` (locked per session; files older than 30 minutes are removed by the daily prune).
+If agentprof is missing or has no `backoff` command, the guard still records the refusal and
+prints the old "wait 60-120 seconds".
 
-**Refused sessions by name.** `agentprof watch` and the collector's "sessions refused over and
-over" finding now name each session (its title and working folder) instead of only its hash,
-by hashing the names of Claude Code transcripts written in the last 3 days
-(`~/.claude/projects/*/<session id>.jsonl`, the same `sha256[:12]` the guards store) and reading
-the matching transcript's last `aiTitle` and `cwd`. Answers are cached for 10 minutes.
+**Refused sessions by name, in `agentprof watch` only.** `watch` names each session in "sessions
+refused over and over" (its title and working folder) instead of only its hash, by hashing the
+names of Claude Code transcripts written in the last 3 days (`~/.claude/projects/*/<session
+id>.jsonl`, the same `sha256[:12]` the guards store) and reading the matching transcript's last
+`aiTitle` and `cwd`. This is best-effort: if the transcript format changes it falls back to the
+hash. The collector's own finding (logged to the database, shown in banners and `status`, and in
+`agentprof export`) keeps the hash only.
 
 Like the guards, the steward (below) acts; everything else in agentprof only observes.
 

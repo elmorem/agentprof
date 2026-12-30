@@ -156,17 +156,9 @@ def assess(cfg: Config, store, status: dict, since_epoch: float) -> tuple[dict, 
             "AND claude_session_hash IS NOT NULL GROUP BY 1 HAVING n >= ? ORDER BY 2 DESC",
             (since_utc, limit),
         ).fetchall()
-        try:
-            names = sessions.describe({r["s"] for r in rows}) if rows else {}
-        except Exception:
-            names = {}
-        out["repeat_refused_sessions"] = [
-            {"session": r["s"][:8], "n": r["n"], **names.get(r["s"], {})} for r in rows
-        ]
+        out["repeat_refused_sessions"] = [{"session": r["s"][:8], "n": r["n"]} for r in rows]
         if rows:
-            top = ", ".join(
-                f"{sessions.label(r['s'], names.get(r['s']))} {r['n']}x" for r in rows[:3]
-            )
+            top = ", ".join(f"{r['s'][:8]} {r['n']}x" for r in rows[:3])
             more = f" and {len(rows) - 3} more" if len(rows) > 3 else ""
             found.append(Finding("guards.repeat", f"sessions refused over and over: {top}{more}"))
 
@@ -323,9 +315,35 @@ def gather(cfg: Config, store, since_epoch: float, *, run=procenv.run) -> dict:
     details["collector"] = {"pid": status.get("pid"), "running": _pid_alive(status.get("pid"))}
     if status and not details["collector"]["running"]:
         found.append(Finding("collector.down", "the collector is not running (`agentprof start`)"))
+    found = _name_refused_sessions(details, found)
     details["format"] = FORMAT
     details["attention"] = [asdict(f) for f in _dedupe(found + more)]
     return details
+
+
+def _name_refused_sessions(details: dict, found: list[Finding]) -> list[Finding]:
+    """Name the sessions refused over and over, for the person running `agentprof watch`.
+
+    Only here, never in :func:`assess`: the collector logs assess's findings to the database
+    and they reach status.json, banners and `agentprof export`, which keep sessions as hashes.
+    `watch` prints to the screen and stores nothing.
+    """
+    rows = details.get("repeat_refused_sessions") or []
+    if not rows:
+        return found
+    try:
+        names = sessions.describe({r["session"] for r in rows})
+    except Exception:
+        return found
+    if not names:
+        return found
+    for r in rows:
+        r.update(names.get(r["session"], {}))
+    top = ", ".join(f"{sessions.label(r['session'], names.get(r['session']))} {r['n']}x"
+                    for r in rows[:3])  # fmt: skip
+    more = f" and {len(rows) - 3} more" if len(rows) > 3 else ""
+    message = f"sessions refused over and over: {top}{more}"
+    return [Finding(f.key, message) if f.key == "guards.repeat" else f for f in found]
 
 
 def _pid_alive(pid) -> bool:

@@ -14,6 +14,8 @@ Like ``gates.record`` it must never fail loudly: on any error it returns the old
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import math
 import os
@@ -25,7 +27,9 @@ from agentprof.redact import hash_value
 
 # Refusals a session waits out: retrying sooner cannot succeed and only adds load.
 WAITABLE_REASONS = ("concurrency", "memory_pressure", "other")
-WINDOW_S = 15 * 60  # refusals counted towards the next wait
+# Refusals counted towards the next wait. Not the same as `[limiter] backoff_window_min`, which
+# is how long after a refusal the report still matches the session's next job to it.
+WINDOW_S = 15 * 60
 KEEP_S = 30 * 60  # history kept in the file
 # Wait in seconds after the 1st, 2nd, 3rd, ... refusal in the window; the last value repeats.
 SCHEDULE_S = (120, 180, 300, 300, 600)
@@ -59,19 +63,44 @@ def message(count: int, wait_s: int) -> str:
 
 
 def _record(session_hash: str, now: float) -> int:
-    """Add a refusal at ``now``; return how many fall in the last WINDOW_S seconds."""
+    """Add a refusal at ``now``; return how many fall in the last WINDOW_S seconds.
+
+    Two refusals of one session at the same moment (parallel tool calls) are serialized by a
+    lock on ``<hash>.lock`` so neither is lost; the write itself is an atomic replace.
+    """
     d = backoff_dir()
     d.mkdir(parents=True, exist_ok=True)
     f = d / f"{session_hash}.json"
-    try:
-        times = [float(t) for t in json.loads(f.read_text())]
-    except (OSError, ValueError, TypeError):
-        times = []
-    times = [t for t in times if now - KEEP_S <= t <= now] + [now]
-    tmp = d / f".{session_hash}.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(times))
-    tmp.replace(f)
+    with open(d / f"{session_hash}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            times = [float(t) for t in json.loads(f.read_text())]
+        except (OSError, ValueError, TypeError):
+            times = []
+        times = [t for t in times if now - KEEP_S <= t <= now] + [now]
+        tmp = d / f".{session_hash}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(times))
+        tmp.replace(f)
     return sum(1 for t in times if now - t <= WINDOW_S)
+
+
+def prune(now: float | None = None) -> int:
+    """Remove state, lock and leftover temp files untouched for KEEP_S; return how many.
+
+    Called from the collector's daily prune. A file this old holds no refusal that still
+    counts, so removing it changes no advice.
+    """
+    d = backoff_dir()
+    if not d.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else now) - KEEP_S
+    removed = 0
+    for p in d.iterdir():
+        with contextlib.suppress(OSError):
+            if p.is_file() and p.stat().st_mtime < cutoff:
+                p.unlink()
+                removed += 1
+    return removed
 
 
 def advice(reason: str, session: str | None, now: float | None = None) -> str:
