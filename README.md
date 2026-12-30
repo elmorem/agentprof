@@ -104,6 +104,22 @@ the command at 16 GB or more (`PYTEST_TOTAL_MAX_GB` overrides). Refusals are rec
 `agentprof gate --reason other --source pytest-guard-total`. It fails open if the measurement
 fails.
 
+**Growing back-off (2026-12-30; both guards; originals kept as `*.bak-2026-12-30-pre-backoff`).**
+Every busy-machine refusal used to say "wait 60-120 seconds"; agents retried every half minute
+anyway, and on 2026-12-30 two sessions were refused 23 and 15 times in about ten minutes while
+memory pressure was at warning. The guards now call `agentprof gate ... --print-backoff` and
+print its answer: the wait grows with each refusal of that session in the last 15 minutes
+(2, 3, 5, 5, then 10 minutes) and from the second refusal on the line says which refusal this
+is. Only refusals that waiting can fix get it (memory pressure, load, concurrency, total memory);
+`-n` and `--cov` refusals keep their own text. The count lives in `<home>/backoff/<session
+hash>.json`; if agentprof is missing or fails, the guard prints the old "wait 60-120 seconds".
+
+**Refused sessions by name.** `agentprof watch` and the collector's "sessions refused over and
+over" finding now name each session (its title and working folder) instead of only its hash,
+by hashing the names of Claude Code transcripts written in the last 3 days
+(`~/.claude/projects/*/<session id>.jsonl`, the same `sha256[:12]` the guards store) and reading
+the matching transcript's last `aiTitle` and `cwd`. Answers are cached for 10 minutes.
+
 Like the guards, the steward (below) acts; everything else in agentprof only observes.
 
 Because the guard rejects instead of queueing, the cost of the limit is measured from these

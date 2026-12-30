@@ -127,6 +127,37 @@ def test_incidents_runaways_refusals_and_repeat_sessions(store):
     assert "guards.repeat" not in _keys(found)
 
 
+def test_repeat_refused_session_is_named_from_its_transcript(store):
+    import json
+    import os
+    from pathlib import Path
+
+    from agentprof.redact import hash_value
+
+    sid = "0265dd35-71cc-4675-aa2c-1489904a2d1f"
+    d = Path(os.environ["AGENTPROF_CLAUDE_PROJECTS"]) / "-Users-x-dash-agents"
+    d.mkdir()
+    (d / f"{sid}.jsonl").write_text(
+        json.dumps({"cwd": "/w/dash-agents-dm-3a-8821"}) + "\n"
+        + json.dumps({"aiTitle": "DM-3a runtime"}) + "\n"
+    )  # fmt: skip
+    now = clock.utc_now()
+    for i in range(12):
+        store.conn.execute(
+            "INSERT INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, reason, "
+            "category, claude_session_hash, source) VALUES (?, 'h', ?, 0, 'rejected', "
+            "'memory_pressure', 'pytest', ?, 'pytest-guard')",
+            (f"b{i}", now, hash_value(sid)),
+        )
+    details, found = _assess(store)
+    msg = next(f.message for f in found if f.key == "guards.repeat")
+    assert msg == "sessions refused over and over: DM-3a runtime (dash-agents-dm-3a-8821) 12x"
+    assert details["repeat_refused_sessions"] == [{
+        "session": hash_value(sid)[:8], "n": 12,
+        "title": "DM-3a runtime", "folder": "dash-agents-dm-3a-8821",
+    }]  # fmt: skip
+
+
 def test_status_file_findings_daemon_disk_settings_and_docker(store):
     status = {
         "watch": {"fseventsd": {"gb": 12.0, "over": True, "warn_gb": 3.0}, "x": None},

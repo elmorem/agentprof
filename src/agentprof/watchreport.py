@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
-from agentprof import clock, dockerctx, paths, procenv
+from agentprof import clock, dockerctx, paths, procenv, sessions
 from agentprof.config import Config
 
 GIB = 1024**3
@@ -156,9 +156,17 @@ def assess(cfg: Config, store, status: dict, since_epoch: float) -> tuple[dict, 
             "AND claude_session_hash IS NOT NULL GROUP BY 1 HAVING n >= ? ORDER BY 2 DESC",
             (since_utc, limit),
         ).fetchall()
-        out["repeat_refused_sessions"] = [{"session": r["s"][:8], "n": r["n"]} for r in rows]
+        try:
+            names = sessions.describe({r["s"] for r in rows}) if rows else {}
+        except Exception:
+            names = {}
+        out["repeat_refused_sessions"] = [
+            {"session": r["s"][:8], "n": r["n"], **names.get(r["s"], {})} for r in rows
+        ]
         if rows:
-            top = ", ".join(f"{r['s'][:8]} {r['n']}x" for r in rows[:3])
+            top = ", ".join(
+                f"{sessions.label(r['s'], names.get(r['s']))} {r['n']}x" for r in rows[:3]
+            )
             more = f" and {len(rows) - 3} more" if len(rows) > 3 else ""
             found.append(Finding("guards.repeat", f"sessions refused over and over: {top}{more}"))
 

@@ -343,6 +343,15 @@ def cmd_gate(a) -> int:
         source=a.source,
         decision=a.decision,
     )
+    if a.print_backoff and a.decision == "rejected":
+        from agentprof import backoff
+
+        try:
+            line = backoff.advice(a.reason, a.session or None)
+        except Exception:
+            line = backoff.DEFAULT_ADVICE
+        if line:
+            print(line)
     return 0  # never affects the caller
 
 
@@ -934,6 +943,11 @@ def build_parser():
     s.add_argument("--source", default="pytest-guard")
     s.add_argument(
         "--decision", default="rejected", help="rejected | warned (a warning refuses nothing)"
+    )
+    s.add_argument(
+        "--print-backoff",
+        action="store_true",
+        help="print how long this session should wait before retrying (grows with each refusal)",
     )
     s.set_defaults(func=cmd_gate)
 
