@@ -22,6 +22,13 @@ def ap_home(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTPROF_DEBUG", raising=False)
     for k in ("AGENTPROF_INTERVAL_HOST", "AGENTPROF_INTERVAL_PROC", "AGENTPROF_INTERVAL_DOCKER"):
         monkeypatch.delenv(k, raising=False)
+    # Session names are looked up in Claude Code's transcripts; never read the real ones.
+    projects = tmp_path / "claude-projects"
+    projects.mkdir()
+    monkeypatch.setenv("AGENTPROF_CLAUDE_PROJECTS", str(projects))
+    from agentprof import sessions
+
+    sessions._cache.clear()
     return home
 
 

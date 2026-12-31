@@ -127,6 +127,50 @@ def test_incidents_runaways_refusals_and_repeat_sessions(store):
     assert "guards.repeat" not in _keys(found)
 
 
+def test_repeat_refused_session_is_named_only_for_watch(store):
+    import json
+    import os
+    from pathlib import Path
+
+    from agentprof.redact import hash_value
+
+    sid = "0265dd35-71cc-4675-aa2c-1489904a2d1f"
+    d = Path(os.environ["AGENTPROF_CLAUDE_PROJECTS"]) / "-Users-x-dash-agents"
+    d.mkdir()
+    (d / f"{sid}.jsonl").write_text(
+        json.dumps({"cwd": "/w/dash-agents-dm-3a-8821"}) + "\n"
+        + json.dumps({"aiTitle": "DM-3a runtime"}) + "\n"
+    )  # fmt: skip
+    now = clock.utc_now()
+    for i in range(12):
+        store.conn.execute(
+            "INSERT INTO gate_event (attempt_id, host_id, ts_utc, mono_ns, decision, reason, "
+            "category, claude_session_hash, source) VALUES (?, 'h', ?, 0, 'rejected', "
+            "'memory_pressure', 'pytest', ?, 'pytest-guard')",
+            (f"b{i}", now, hash_value(sid)),
+        )
+    short = hash_value(sid)[:8]
+    # assess (the collector: logged, banners, export) keeps the hash only.
+    details, found = _assess(store)
+    msg = next(f.message for f in found if f.key == "guards.repeat")
+    assert msg == f"sessions refused over and over: {short} 12x"
+    assert details["repeat_refused_sessions"] == [{"session": short, "n": 12}]
+    # `watch` names it on screen.
+    named = watchreport._name_refused_sessions(details, found)
+    msg = next(f.message for f in named if f.key == "guards.repeat")
+    assert msg == "sessions refused over and over: DM-3a runtime (dash-agents-dm-3a-8821) 12x"
+    assert details["repeat_refused_sessions"] == [
+        {"session": short, "n": 12, "title": "DM-3a runtime", "folder": "dash-agents-dm-3a-8821"}
+    ]
+
+
+def test_naming_leaves_findings_alone_when_nothing_matches(store):
+    details = {"repeat_refused_sessions": [{"session": "abcdef12", "n": 9}]}
+    found = [watchreport.Finding("guards.repeat", "sessions refused over and over: abcdef12 9x")]
+    assert watchreport._name_refused_sessions(details, found) == found
+    assert watchreport._name_refused_sessions({}, found) == found
+
+
 def test_status_file_findings_daemon_disk_settings_and_docker(store):
     status = {
         "watch": {"fseventsd": {"gb": 12.0, "over": True, "warn_gb": 3.0}, "x": None},

@@ -976,6 +976,12 @@ def prune(store: Store, cfg: Config, *, ingester: Ingester | None = None) -> dic
     )
     if ingester is not None:
         stats["spool_dirs_removed"] = ingester.cleanup_archive(s.spool_keep_days)
+    try:
+        from agentprof import backoff
+
+        stats["backoff_files_removed"] = backoff.prune()
+    except Exception:
+        pass  # leftover back-off files are harmless; never fail the prune for them
     store.log("info", "service", "prune complete", stats)
     return stats
 
